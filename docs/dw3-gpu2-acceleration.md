@@ -24,3 +24,10 @@ The GPU backend is tested against CPU math with generated inputs. A physical Int
 Iris Xe / QSV benchmark and native Windows execution are separate requirements;
 software Vulkan validation is not evidence of hardware speed. No 5x speedup is
 assumed from shader eligibility alone.
+
+## Reported hardware result
+
+On 2026-12-05 the user reported that the same 10.08-second export dropped from
+more than 360 seconds to 33 seconds: over 10.9x faster. This is a result for that
+specific project and machine, separate from the software-Vulkan correctness
+checks and CPU-only preparation benchmarks. See the [Polish test record](DW3_GPU2_WYNIK_TESTU_PL.md).
