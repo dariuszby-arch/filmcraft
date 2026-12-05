@@ -520,7 +520,51 @@ fn gpu_hook_scenarios() {
     assert_eq!((gpu_render_stats().frames, gpu_render_stats().fallbacks), (24, 0), "{:?}", gpu_render_stats());
 
     reuse_scenario();
+    precision_scenario();
     crate::reset_frame_renderers_for_tests();
+}
+
+/// Main 10 must read the float renderer even when direct 8-bit readback is available.
+fn precision_scenario() {
+    struct PrecisionRenderer;
+    impl FrameRenderer for PrecisionRenderer {
+        fn render(
+            &mut self,
+            _: &Project,
+            _: ItemId,
+            _: Tick,
+            _: filmcraft_render::RenderOptions,
+            _: &dyn filmcraft_render::SourceProvider,
+        ) -> Option<filmcraft_render::Image> {
+            let mut image = filmcraft_render::Image::filled(320, 180, [0.4, 0.4, 0.4, 1.0]);
+            image.px[4] = 0.40005;
+            Some(image)
+        }
+        fn caps(&self) -> filmcraft_render::plan::DeviceCaps {
+            filmcraft_render::plan::DeviceCaps::ALL
+        }
+        fn render_rgba8(
+            &mut self,
+            _: &Project,
+            _: ItemId,
+            _: Tick,
+            _: filmcraft_render::RenderOptions,
+            _: &dyn filmcraft_render::SourceProvider,
+        ) -> Option<(usize, usize, Vec<u8>)> {
+            Some((320, 180, [0, 0, 0, 255].repeat(320 * 180)))
+        }
+    }
+    crate::reset_frame_renderers_for_tests();
+    crate::register_frame_renderer(|| Some(Box::new(PrecisionRenderer) as Box<dyn FrameRenderer>));
+    let (p, seq, m) = project();
+    let settings = ExportSettings { format: Format::Hevc, hevc_bit_depth: 10, gpu_rendering: GpuRendering::Auto, ..Default::default() };
+    let pipe = crate::pipeline::Pipeline::new(p, seq, &settings, false).unwrap();
+    let rgb = pipe.frame_rgb48(0, &m);
+    let first = u16::from_le_bytes([rgb[0], rgb[1]]);
+    let next = u16::from_le_bytes([rgb[6], rgb[7]]);
+    assert!(first > 0 && next > first, "Main 10 retains fine float gradients, bypassing the 8-bit renderer");
+    let (bytes, _) = pipe.frame(0, &m);
+    assert!(bytes.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "8-bit output uses the renderer's direct byte readback");
 }
 
 /// `gpu_hook_scenarios` case 6 (run from there: the registry is process-global).

@@ -80,7 +80,7 @@ pub(crate) fn export_here(project: &Arc<Project>, seq: ItemId, settings: &Export
     settings.validate()?;
     #[cfg(not(target_arch = "wasm32"))]
     if settings.format == Format::Hevc
-        && let Some(backend) = crate::external_hevc::select(settings)?
+        && let Some(backend) = crate::timed(crate::Stage::Setup, || crate::external_hevc::select(settings))?
     {
         return crate::external_hevc::export(project, seq, settings, sources, progress, backend);
     }

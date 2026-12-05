@@ -152,6 +152,8 @@ pub(crate) struct Pipeline {
     /// Free the pool's float images when the export ends: a standalone export, not one part of a
     /// batch (`ExportSettings::part_of_batch`).
     trim_pool: bool,
+    /// SDR exports needing no float postprocessing may read final bytes on the GPU.
+    rgba8_direct: bool,
 }
 
 impl Drop for Pipeline {
@@ -234,12 +236,23 @@ impl Pipeline {
             }
             RendererPool::new(list)
         };
+        // what `finish` would do to a rendered frame besides encoding it to 8-bit over black: nothing
+        let name_overlay = effects.name_overlay.enabled && !effects.name_overlay.text.trim().is_empty();
+        let rgba8_direct = !hdr_out
+            && !settings.keeps_alpha()
+            && overlay.is_none()
+            && !name_overlay
+            && !effects.timecode_overlay.enabled
+            && geom.offset == (0, 0)
+            && (w, h) == (r.width, r.height)
+            && geom.content.is_none_or(|c| c == (w as usize, h as usize));
         Ok(Pipeline {
             renderer,
             seq_rate: q.settings.frame_rate,
             start_tc: q.start_timecode,
             drop_frame: q.settings.drop_frame,
             trim_pool: !settings.part_of_batch,
+            rgba8_direct,
             project: project.clone(),
             seq,
             rate: r.rate,
@@ -295,10 +308,41 @@ impl Pipeline {
         img
     }
 
+    pub(crate) fn gpu_effect_stage_available(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|p| p.caps.adjust_side > 0)
+    }
+
     /// Output frame `f` as straight sRGB RGBA8 at the output size, or for HDR exports the
     /// encoded R'G'B' floats (3 per pixel). Other export formats keep their DW1 behavior.
     pub fn frame(&self, f: i64, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
-        let img = self.render_float(f, sources);
+        if self.rgba8_direct {
+            let t = self.rate.tick_of(f);
+            let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps));
+            if let Some(pool) = pool {
+                let asked = web_time::Instant::now();
+                let got = pool
+                    .with(|r| {
+                        crate::note_lock_wait(asked.elapsed());
+                        r.render_rgba8(&self.project, self.seq, t, self.opts, sources)
+                    })
+                    .flatten();
+                let (w, h) = (self.w as usize, self.h as usize);
+                if let Some((_, _, mut rgba)) = got.filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == w.saturating_mul(h).saturating_mul(4)) {
+                    note_gpu_frame();
+                    let lim = &self.effects.video_limiter;
+                    if lim.enabled {
+                        limit_rgba8(&mut rgba, lim.min_percent, lim.max_percent);
+                    }
+                    return (rgba, Vec::new());
+                }
+                note_gpu_fallback();
+                return self.encode_float(filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources));
+            }
+        }
+        self.encode_float(self.render_float(f, sources))
+    }
+
+    fn encode_float(&self, img: Image) -> (Vec<u8>, Vec<f32>) {
         let lim = &self.effects.video_limiter;
         if let Some(tf) = self.out_tf.as_ref().filter(|_| self.hdr_out) {
             let mut out = vec![0f32; img.w * img.h * 3];
@@ -327,10 +371,10 @@ impl Pipeline {
     /// Keep the floating point compositor output until the final RGB48 conversion.
     /// RGB48 is passed to FFmpeg without an intermediate RGBA8 quantisation.
     pub fn frame_rgb48(&self, f: i64, sources: &dyn SourceProvider) -> Vec<u8> {
-        let img = self.render_float(f, sources);
+        let img = crate::timed(crate::Stage::Render, || self.render_float(f, sources));
         let lim = &self.effects.video_limiter;
         let limiter = lim.enabled.then_some((lim.min_percent, lim.max_percent));
-        let rgb = image_to_rgb48(&img, limiter);
+        let rgb = crate::timed(crate::Stage::Convert, || image_to_rgb48(&img, limiter));
         filmcraft_frame::pool::recycle_f32(img.px);
         rgb
     }
@@ -409,15 +453,12 @@ impl Pipeline {
 /// uses the continuous transfer curve and quantises only once at 16 bits.
 /// This retains sub-8-bit SDR gradients through the HEVC Main 10 input.
 fn image_to_rgb48(img: &Image, limiter: Option<(f32, f32)>) -> Vec<u8> {
+    let transfer = filmcraft_color::SdrTransfer::get();
     let mut out = vec![0u8; img.w * img.h * 6];
     let limits = limiter.map(|(min, max)| (min.clamp(0.0, 100.0) / 100.0, max.clamp(0.0, 100.0) / 100.0));
     out.par_chunks_mut(img.w * 6).zip(img.px.par_chunks(img.w * 4)).for_each(|(dst, src)| {
         for (o, p) in dst.chunks_exact_mut(6).zip(src.chunks_exact(4)) {
-            let mut rgb = [
-                filmcraft_color::linear_to_srgb(p[0].clamp(0.0, 1.0)),
-                filmcraft_color::linear_to_srgb(p[1].clamp(0.0, 1.0)),
-                filmcraft_color::linear_to_srgb(p[2].clamp(0.0, 1.0)),
-            ];
+            let mut rgb = [transfer.encode(p[0].clamp(0.0, 1.0)), transfer.encode(p[1].clamp(0.0, 1.0)), transfer.encode(p[2].clamp(0.0, 1.0))];
             if let Some((lo, hi)) = limits {
                 limit_px(&mut rgb, lo, hi);
             }

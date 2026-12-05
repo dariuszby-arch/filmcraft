@@ -10,6 +10,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+mod sdr_table;
+pub use sdr_table::SdrTransfer;
+
 pub mod grade;
 pub mod log;
 pub mod lut;

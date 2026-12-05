@@ -284,3 +284,16 @@ The Font Software may be sold as part of a larger software package but no copy o
 THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL BITSTREAM OR THE GNOME FOUNDATION BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.
 
 Except as contained in this notice, the names of Gnome, the Gnome Foundation, and Bitstream Inc., shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior written authorization from the Gnome Foundation or Bitstream Inc., respectively. For further information, contact: fonts at gnome dot org.
+
+DW3 GPU2 adaptations
+-------------------
+GPU readback is adapted from FilmCraft v0.21.0. SDR grading passes and their
+parity tests are adapted from FilmCraft PR #5311 (c68ca2795929db1a271a338e437939045fc3228b).
+CPU cache-local blur and its bit-identity oracle tests are adapted from FilmCraft
+PR #2043 (2cb6abdeec54e94bd935f2129855a485c8cdecb1). These changes remain under
+FilmCraft's MIT OR Apache-2.0 licence; changed files and source revisions are
+listed in ATTRIBUTION.md.
+
+bytemuck 1.25.2 is used unmodified under its Zlib OR Apache-2.0 OR MIT licence.
+Copyright 2019 Lokathor; see the dependency's licence files and the MIT and
+Apache-2.0 licence texts accompanying this distribution.

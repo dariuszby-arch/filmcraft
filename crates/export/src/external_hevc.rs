@@ -23,6 +23,14 @@ pub(crate) enum Backend {
     IntelQsv,
     Libx265,
 }
+impl Backend {
+    fn label(self) -> &'static str {
+        match self {
+            Self::IntelQsv => "Intel Quick Sync (FFmpeg)",
+            Self::Libx265 => "CPU libx265 (FFmpeg)",
+        }
+    }
+}
 
 /// Run FFmpeg without a visible console on Windows. FilmCraft is a GUI app;
 /// CREATE_NO_WINDOW suppresses the transient and long-lived console windows
@@ -88,41 +96,50 @@ pub(crate) fn has_x265() -> bool {
 
 /// A name in `ffmpeg -encoders` alone proves nothing: test whether the driver
 /// can actually open a Main 10 session (as the user's Intel Iris Xe does).
-pub(crate) fn has_intel_qsv() -> bool {
-    static PROBE: OnceLock<bool> = OnceLock::new();
-    *PROBE.get_or_init(|| {
+fn intel_probe() -> &'static std::result::Result<(), String> {
+    static PROBE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
         if !encoder_list().lines().any(|line| line.split_whitespace().nth(1) == Some("hevc_qsv")) {
-            return false;
+            return Err("the selected FFmpeg does not list hevc_qsv".into());
         }
-        ffmpeg_executable().is_some_and(|bin| {
-            ffmpeg_process(bin)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=640x360:rate=30",
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "format=p010le",
-                    "-c:v",
-                    "hevc_qsv",
-                    "-profile:v",
-                    "main10",
-                    "-f",
-                    "null",
-                    "-",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        })
+        let bin = ffmpeg_executable().ok_or_else(|| "FFmpeg was not found".to_string())?;
+        let output = ffmpeg_process(bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30",
+                "-frames:v",
+                "1",
+                "-vf",
+                "format=p010le",
+                "-c:v",
+                "hevc_qsv",
+                "-profile:v",
+                "main10",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let reason = String::from_utf8_lossy(&output.stderr).trim().chars().take(1200).collect::<String>();
+            Err(if reason.is_empty() { format!("FFmpeg QSV probe exited with {}", output.status) } else { reason })
+        }
     })
+}
+
+pub(crate) fn has_intel_qsv() -> bool {
+    intel_probe().is_ok()
 }
 
 pub(crate) fn available() -> bool {
@@ -136,7 +153,10 @@ pub(crate) fn select(settings: &ExportSettings) -> Result<Option<Backend>> {
         HevcEncoder::Platform => return Ok(None),
         HevcEncoder::IntelQsv => {
             if !has_intel_qsv() {
-                return Err(ExportError::Unsupported("Intel HEVC Quick Sync is not available in the installed FFmpeg or GPU driver".into()));
+                return Err(ExportError::Unsupported(format!(
+                    "Intel HEVC Quick Sync is unavailable: {}",
+                    intel_probe().as_ref().err().map(String::as_str).unwrap_or("unknown probe failure")
+                )));
             }
             Backend::IntelQsv
         }
@@ -344,26 +364,48 @@ pub(crate) fn export(
     command.stderr(Stdio::from(File::create(&video_log).map_err(|e| ExportError::Io(e.to_string()))?));
     let mut process = ChildGuard(command.spawn().map_err(|e| ExportError::Io(format!("could not start FFmpeg: {e}")))?);
     let mut input = process.0.stdin.take().ok_or_else(|| ExportError::Io("FFmpeg stdin is unavailable".into()))?;
+    crate::note_stage(crate::Stage::Setup, started.elapsed());
+    let mut warnings = Vec::new();
+    if settings.hevc_encoder == HevcEncoder::Auto && backend == Backend::Libx265 {
+        warnings.push(format!(
+            "This export uses CPU libx265 because Intel Quick Sync was unavailable: {}",
+            intel_probe().as_ref().err().map(String::as_str).unwrap_or("unknown probe failure")
+        ));
+    }
+    if settings.gpu_rendering == crate::GpuRendering::Auto && !pipeline.gpu_effect_stage_available() {
+        warnings.push("GPU rendering was requested, but no GPU effect stage is available; grading uses the CPU".into());
+    }
+    for warning in &warnings {
+        log::warn!("{warning}");
+    }
     if !settings.part_of_batch {
         progress.total.store(frames.saturating_add(u64::from(settings.include_audio)), Ordering::Relaxed);
-        progress.set_status(format!("Encoding {} frames (HEVC {}-bit / FFmpeg)", frames, settings.hevc_bit_depth));
+        let effects = if pipeline.gpu_effect_stage_available() { "GPU effect stage ready" } else { "CPU effects" };
+        progress.set_status(format!("Encoding {} frames (HEVC {}-bit / {} / {effects})", frames, settings.hevc_bit_depth, backend.label()));
     }
     for f in f0..f1 {
         if progress.cancel.load(Ordering::Relaxed) {
             return Err(ExportError::Cancelled);
         }
-        let rgba = if settings.hevc_bit_depth == 10 { pipeline.frame_rgb48(f, sources) } else { pipeline.frame(f, sources).0 };
+        let rgba =
+            if settings.hevc_bit_depth == 10 { pipeline.frame_rgb48(f, sources) } else { crate::timed(crate::Stage::Render, || pipeline.frame(f, sources).0) };
         if filmcraft_media::pending::take() {
             return Err(ExportError::Io("source media is pending; external FFmpeg requires a local ready source".into()));
         }
-        input.write_all(&rgba).map_err(|e| ExportError::Encode(format!("FFmpeg input pipe: {e}")))?;
+        crate::timed(crate::Stage::Encode, || input.write_all(&rgba)).map_err(|e| ExportError::Encode(format!("FFmpeg input pipe: {e}")))?;
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     drop(input);
-    let status = process.0.wait().map_err(|e| ExportError::Io(e.to_string()))?;
+    let status = crate::timed(crate::Stage::Finish, || process.0.wait()).map_err(|e| ExportError::Io(e.to_string()))?;
     if !status.success() {
         let why = fs::read_to_string(&video_log).unwrap_or_else(|_| "no encoder error details".into());
         return Err(ExportError::Encode(format!("FFmpeg HEVC: {}", why.trim())));
+    }
+    if backend == Backend::IntelQsv {
+        crate::note_hw_encode_session();
+        for _ in 0..frames {
+            crate::note_hw_encode_frame();
+        }
     }
     // The FilmCraft audio path performs the same sequence mix, loudness processing and AAC
     // encode as its regular MP4 export. Remuxing is stream-copy: no second lossy encode.
@@ -411,14 +453,8 @@ pub(crate) fn export(
         bytes,
         render_fps: frames as f64 / seconds.max(1e-6),
         extra_files: Vec::new(),
-        encoder: Some(
-            match backend {
-                Backend::IntelQsv => "Intel Quick Sync (FFmpeg)",
-                Backend::Libx265 => "libx265 (FFmpeg)",
-            }
-            .into(),
-        ),
-        warnings: Vec::new(),
+        encoder: Some(backend.label().into()),
+        warnings,
     })
 }
 
