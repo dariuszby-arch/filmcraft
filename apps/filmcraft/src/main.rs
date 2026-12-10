@@ -285,7 +285,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
 fn native_options(agent: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FilmCraft 0.20.2 DW3 GPU2")
+            .with_title("FilmCraft 0.20.2 DW3 GPU3")
             .with_inner_size([1600.0, 980.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
@@ -373,7 +373,7 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
             }
         }
         let mut app = FilmcraftApp::new(session);
-        app.set_startup_update_check(true);
+        app.set_startup_update_check(app.session.prefs.general.check_updates_on_startup);
         app.graphics_notice = notice;
         if recover == Some(false) {
             app.dialog = None;

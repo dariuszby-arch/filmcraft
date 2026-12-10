@@ -21,16 +21,35 @@ use crate::{Arc, BitrateMode, ExportError, ExportSettings, Format, HevcEncoder, 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Backend {
     IntelQsv,
+    NvidiaNvenc,
+    Vaapi(&'static str),
     Libx265,
 }
 impl Backend {
     fn label(self) -> &'static str {
         match self {
             Self::IntelQsv => "Intel Quick Sync (FFmpeg)",
+            Self::NvidiaNvenc => "NVIDIA NVENC (FFmpeg)",
+            Self::Vaapi(_) => "VAAPI (FFmpeg)",
             Self::Libx265 => "CPU libx265 (FFmpeg)",
         }
     }
+
+    fn codec(self) -> &'static str {
+        match self {
+            Self::IntelQsv => "hevc_qsv",
+            Self::NvidiaNvenc => "hevc_nvenc",
+            Self::Vaapi(_) => "hevc_vaapi",
+            Self::Libx265 => "libx265",
+        }
+    }
+
+    fn hardware(self) -> bool {
+        self != Self::Libx265
+    }
 }
+
+mod probe;
 
 /// Run FFmpeg without a visible console on Windows. FilmCraft is a GUI app;
 /// CREATE_NO_WINDOW suppresses the transient and long-lived console windows
@@ -91,96 +110,52 @@ fn encoder_list() -> &'static str {
 }
 
 pub(crate) fn has_x265() -> bool {
-    encoder_list().lines().any(|line| line.split_whitespace().nth(1) == Some("libx265"))
-}
-
-/// A name in `ffmpeg -encoders` alone proves nothing: test whether the driver
-/// can actually open a Main 10 session (as the user's Intel Iris Xe does).
-fn intel_probe() -> &'static std::result::Result<(), String> {
-    static PROBE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        if !encoder_list().lines().any(|line| line.split_whitespace().nth(1) == Some("hevc_qsv")) {
-            return Err("the selected FFmpeg does not list hevc_qsv".into());
-        }
-        let bin = ffmpeg_executable().ok_or_else(|| "FFmpeg was not found".to_string())?;
-        let output = ffmpeg_process(bin)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=640x360:rate=30",
-                "-frames:v",
-                "1",
-                "-vf",
-                "format=p010le",
-                "-c:v",
-                "hevc_qsv",
-                "-profile:v",
-                "main10",
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            let reason = String::from_utf8_lossy(&output.stderr).trim().chars().take(1200).collect::<String>();
-            Err(if reason.is_empty() { format!("FFmpeg QSV probe exited with {}", output.status) } else { reason })
-        }
-    })
-}
-
-pub(crate) fn has_intel_qsv() -> bool {
-    intel_probe().is_ok()
+    probe::listed("libx265")
 }
 
 pub(crate) fn available() -> bool {
-    has_x265() || has_intel_qsv()
+    // The menu reflects FFmpeg support. A real driver probe is run with the selected
+    // depth and quality/rate mode when starting an export, not on the GUI thread.
+    has_x265() || ["hevc_nvenc", "hevc_vaapi", "hevc_qsv"].iter().any(|name| probe::listed(name))
 }
 
-/// `None` means to keep using FilmCraft's existing platform encoder.
-/// Never silently switch an explicitly chosen backend to another one.
+/// `None` keeps the existing native platform encoder. Explicit choices never change backend.
 pub(crate) fn select(settings: &ExportSettings) -> Result<Option<Backend>> {
-    let selected = match settings.hevc_encoder {
-        HevcEncoder::Platform => return Ok(None),
-        HevcEncoder::IntelQsv => {
-            if !has_intel_qsv() {
-                return Err(ExportError::Unsupported(format!(
-                    "Intel HEVC Quick Sync is unavailable: {}",
-                    intel_probe().as_ref().err().map(String::as_str).unwrap_or("unknown probe failure")
-                )));
+    select_excluding(settings, &[])
+}
+
+fn choose_with(
+    settings: &ExportSettings,
+    candidates: Vec<Backend>,
+    excluded: &[Backend],
+    mut check: impl FnMut(Backend) -> std::result::Result<(), String>,
+) -> Result<Option<Backend>> {
+    let mut failures = Vec::new();
+    for backend in candidates.into_iter().filter(|b| !excluded.contains(b)) {
+        match check(backend) {
+            Ok(()) => {
+                log::info!("HEVC encoder probe passed: {} ({}-bit)", backend.label(), settings.hevc_bit_depth);
+                return Ok(Some(backend));
             }
-            Backend::IntelQsv
-        }
-        HevcEncoder::Libx265 => {
-            if !has_x265() {
-                return Err(ExportError::Unsupported("FFmpeg with libx265 is required for CPU HEVC export".into()));
-            }
-            Backend::Libx265
-        }
-        HevcEncoder::Auto => {
-            // Keep macOS's native VideoToolbox export when a caller has not opted into FFmpeg.
-            if cfg!(target_os = "macos") {
-                return Ok(None);
-            }
-            if has_intel_qsv() {
-                Backend::IntelQsv
-            } else if has_x265() {
-                Backend::Libx265
-            } else {
-                return Ok(None);
+            Err(reason) => {
+                log::info!("HEVC encoder declined: {}: {reason}", backend.label());
+                failures.push(format!("{}: {reason}", backend.label()));
             }
         }
-    };
-    Ok(Some(selected))
+    }
+    if settings.hevc_encoder == HevcEncoder::Auto {
+        Ok(None)
+    } else {
+        let reason = if failures.is_empty() { "no render device is available for this backend on this system".into() } else { failures.join("; ") };
+        Err(ExportError::Unsupported(format!("Selected HEVC encoder is unavailable: {reason}")))
+    }
+}
+
+fn select_excluding(settings: &ExportSettings, excluded: &[Backend]) -> Result<Option<Backend>> {
+    if settings.hevc_encoder == HevcEncoder::Platform || (cfg!(target_os = "macos") && settings.hevc_encoder == HevcEncoder::Auto) {
+        return Ok(None);
+    }
+    choose_with(settings, probe::choices(settings), excluded, |b| probe::check(settings, b))
 }
 
 struct TempDir(PathBuf);
@@ -236,62 +211,88 @@ fn encoding_args(settings: &ExportSettings, backend: Backend, width: u32, height
     .collect();
     args.push(format!("{width}x{height}"));
     args.extend(["-framerate".into(), fps.into(), "-i".into(), "pipe:0".into()]);
-    // Explicit matrix/range: without this FFmpeg may encode BT.601 YUV from the RGBA frames.
+    if let Backend::Vaapi(device) = backend {
+        args.splice(0..0, ["-vaapi_device".into(), device.into()]);
+    }
+    args.extend(output_args(settings, backend, bitrate, max_bitrate));
+    args
+}
+
+fn output_args(settings: &ExportSettings, backend: Backend, bitrate: u32, max_bitrate: u32) -> Vec<String> {
+    let mut args = Vec::new();
     let pixel_format = match (backend, settings.hevc_bit_depth) {
-        (Backend::IntelQsv, 10) => "p010le",
-        (Backend::IntelQsv, _) => "nv12",
         (Backend::Libx265, 10) => "yuv420p10le",
         (Backend::Libx265, _) => "yuv420p",
+        (_, 10) => "p010le",
+        _ => "nv12",
     };
-    let vf = format!("scale=in_range=pc:out_range=tv:out_color_matrix=bt709:flags=lanczos,format={pixel_format}");
-    args.extend(["-vf".into(), vf, "-c:v".into()]);
-    args.push(match backend {
-        Backend::IntelQsv => "hevc_qsv".into(),
-        Backend::Libx265 => "libx265".into(),
-    });
-    args.extend(["-profile:v".into(), if settings.hevc_bit_depth == 10 { "main10".into() } else { "main".into() }]);
-    match settings.bitrate_mode {
-        BitrateMode::Crf => {
-            args.extend([
-                match backend {
-                    Backend::IntelQsv => "-global_quality",
-                    Backend::Libx265 => "-crf",
-                }
-                .into(),
-                arg_string(settings.crf),
-            ]);
-        }
-        BitrateMode::Cbr | BitrateMode::Vbr1Pass => {
-            args.extend(["-b:v".into(), format!("{}k", bitrate)]);
-            let ceiling = if settings.bitrate_mode == BitrateMode::Cbr { bitrate } else { max_bitrate };
-            args.extend(["-maxrate".into(), format!("{ceiling}k"), "-bufsize".into(), format!("{}k", ceiling.saturating_mul(2))]);
-            if settings.bitrate_mode == BitrateMode::Cbr {
-                args.extend(["-minrate".into(), format!("{bitrate}k")]);
-            }
-        }
-        BitrateMode::Vbr2Pass => {} // rejected before invoking FFmpeg
+    // RGB48 / RGBA remain full-range input; make limited-range BT.709 explicit for TV playback.
+    let mut vf = format!("scale=in_range=pc:out_range=tv:out_color_matrix=bt709:flags=lanczos,format={pixel_format}");
+    if matches!(backend, Backend::Vaapi(_)) {
+        vf.push_str(",hwupload");
     }
+    args.extend(["-vf".into(), vf, "-c:v".into(), backend.codec().into()]);
+    args.extend(["-profile:v".into(), if settings.hevc_bit_depth == 10 { "main10".into() } else { "main".into() }]);
+    if backend == Backend::NvidiaNvenc {
+        // Conservative buffers for Pascal / GTX 1050 2 GiB; its HEVC engine has no B-frames.
+        args.extend(["-preset", "p4", "-surfaces", "8", "-rc-lookahead", "0", "-bf", "0"].map(str::to_string));
+    }
+    args.extend(rate_args(settings, backend, bitrate, max_bitrate));
     if backend == Backend::Libx265 {
         args.extend(["-preset".into(), "medium".into(), "-x265-params".into(), "colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited".into()]);
     }
-    args.extend([
-        "-color_range".into(),
-        "tv".into(),
-        "-color_primaries".into(),
-        "bt709".into(),
-        "-color_trc".into(),
-        "bt709".into(),
-        "-colorspace".into(),
-        "bt709".into(),
-        // Also write the colour triplet into the coded stream's VUI (not only MP4 colr).
-        "-bsf:v".into(),
-        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0".into(),
-        "-tag:v".into(),
-        "hvc1".into(),
-        "-an".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-    ]);
+    args.extend(
+        [
+            "-color_range",
+            "tv",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-bsf:v",
+            "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+            "-tag:v",
+            "hvc1",
+            "-an",
+            "-movflags",
+            "+faststart",
+        ]
+        .map(str::to_string),
+    );
+    args
+}
+
+fn rate_args(settings: &ExportSettings, backend: Backend, bitrate: u32, max_bitrate: u32) -> Vec<String> {
+    let mut args = Vec::new();
+    if settings.bitrate_mode == BitrateMode::Crf {
+        match backend {
+            Backend::IntelQsv => args.extend(["-global_quality".into(), arg_string(settings.crf)]),
+            Backend::NvidiaNvenc => args.extend(["-rc".into(), "vbr".into(), "-cq".into(), arg_string(settings.crf), "-b:v".into(), "0".into()]),
+            Backend::Vaapi(_) => args.extend(["-rc_mode".into(), "CQP".into(), "-qp".into(), arg_string(settings.crf.round().clamp(0.0, 51.0) as u8)]),
+            Backend::Libx265 => args.extend(["-crf".into(), arg_string(settings.crf)]),
+        }
+    } else if matches!(settings.bitrate_mode, BitrateMode::Cbr | BitrateMode::Vbr1Pass) {
+        let cbr = settings.bitrate_mode == BitrateMode::Cbr;
+        match backend {
+            Backend::NvidiaNvenc => args.extend(["-rc".into(), if cbr { "cbr".into() } else { "vbr".into() }]),
+            Backend::Vaapi(_) => args.extend(["-rc_mode".into(), if cbr { "CBR".into() } else { "VBR".into() }]),
+            _ => {}
+        }
+        let ceiling = if cbr { bitrate } else { max_bitrate };
+        args.extend([
+            "-b:v".into(),
+            format!("{bitrate}k"),
+            "-maxrate".into(),
+            format!("{ceiling}k"),
+            "-bufsize".into(),
+            format!("{}k", ceiling.saturating_mul(2)),
+        ]);
+        if cbr {
+            args.extend(["-minrate".into(), format!("{bitrate}k")]);
+        }
+    }
     args
 }
 
@@ -316,6 +317,48 @@ fn save_output(from: &Path, settings: &ExportSettings) -> Result<u64> {
     let size = std::io::copy(&mut source, &mut dest).map_err(|e| ExportError::Io(e.to_string()))?;
     dest.flush().map_err(|e| ExportError::Io(e.to_string()))?;
     Ok(size)
+}
+
+fn retryable(settings: &ExportSettings, backend: Backend, error: &ExportError) -> bool {
+    settings.hevc_encoder == HevcEncoder::Auto
+        && backend.hardware()
+        && matches!(error, ExportError::Encode(text) if text.starts_with("FFmpeg input pipe:") || text.starts_with("FFmpeg HEVC:"))
+}
+
+pub(crate) fn export_with_fallback(
+    project: &Arc<Project>,
+    seq: ItemId,
+    settings: &ExportSettings,
+    sources: &dyn SourceProvider,
+    progress: &Progress,
+    initial: Backend,
+) -> Result<Report> {
+    let mut backend = initial;
+    let mut failed = Vec::new();
+    let mut warnings = Vec::new();
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+        match export(project, seq, settings, sources, progress, backend) {
+            Ok(mut report) => {
+                report.warnings.splice(0..0, warnings);
+                return Ok(report);
+            }
+            Err(error) if retryable(settings, backend, &error) => {
+                let why = format!("{} failed; Auto is trying another encoder: {error}", backend.label());
+                log::warn!("{why}");
+                warnings.push(why.clone());
+                failed.push(backend);
+                progress.set_status(why);
+                if progress.cancel.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                backend = select_excluding(settings, &failed)?.ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(crate) fn export(
@@ -345,7 +388,7 @@ pub(crate) fn export(
     }
     let started = std::time::Instant::now();
     let range = export_range(project, seq, settings)?;
-    let pipeline = Pipeline::new(project.clone(), seq, settings, false)?;
+    let pipeline = Pipeline::new_serial(project.clone(), seq, settings, false)?;
     if pipeline.w % 2 != 0 || pipeline.h % 2 != 0 {
         return Err(ExportError::Unsupported("HEVC 4:2:0 requires even frame dimensions".into()));
     }
@@ -367,10 +410,7 @@ pub(crate) fn export(
     crate::note_stage(crate::Stage::Setup, started.elapsed());
     let mut warnings = Vec::new();
     if settings.hevc_encoder == HevcEncoder::Auto && backend == Backend::Libx265 {
-        warnings.push(format!(
-            "This export uses CPU libx265 because Intel Quick Sync was unavailable: {}",
-            intel_probe().as_ref().err().map(String::as_str).unwrap_or("unknown probe failure")
-        ));
+        warnings.push(format!("This export uses CPU libx265 after hardware encoder probes: {}", probe::failure_summary(settings)));
     }
     if settings.gpu_rendering == crate::GpuRendering::Auto && !pipeline.gpu_effect_stage_available() {
         warnings.push("GPU rendering was requested, but no GPU effect stage is available; grading uses the CPU".into());
@@ -380,6 +420,7 @@ pub(crate) fn export(
     }
     if !settings.part_of_batch {
         progress.total.store(frames.saturating_add(u64::from(settings.include_audio)), Ordering::Relaxed);
+        progress.done.store(0, Ordering::Relaxed);
         let effects = if pipeline.gpu_effect_stage_available() { "GPU effect stage ready" } else { "CPU effects" };
         progress.set_status(format!("Encoding {} frames (HEVC {}-bit / {} / {effects})", frames, settings.hevc_bit_depth, backend.label()));
     }
@@ -392,7 +433,10 @@ pub(crate) fn export(
         if filmcraft_media::pending::take() {
             return Err(ExportError::Io("source media is pending; external FFmpeg requires a local ready source".into()));
         }
-        crate::timed(crate::Stage::Encode, || input.write_all(&rgba)).map_err(|e| ExportError::Encode(format!("FFmpeg input pipe: {e}")))?;
+        crate::timed(crate::Stage::Encode, || input.write_all(&rgba)).map_err(|e| {
+            let detail = fs::read_to_string(&video_log).unwrap_or_default();
+            ExportError::Encode(format!("FFmpeg input pipe: {e}; {}", detail.trim()))
+        })?;
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     drop(input);
@@ -401,7 +445,7 @@ pub(crate) fn export(
         let why = fs::read_to_string(&video_log).unwrap_or_else(|_| "no encoder error details".into());
         return Err(ExportError::Encode(format!("FFmpeg HEVC: {}", why.trim())));
     }
-    if backend == Backend::IntelQsv {
+    if backend.hardware() {
         crate::note_hw_encode_session();
         for _ in 0..frames {
             crate::note_hw_encode_frame();
@@ -461,6 +505,82 @@ pub(crate) fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nvidia_main10_keeps_precision_and_uses_nvenc_quality() {
+        let s = ExportSettings { format: Format::Hevc, hevc_bit_depth: 10, bitrate_mode: BitrateMode::Crf, ..Default::default() };
+        let args = encoding_args(&s, Backend::NvidiaNvenc, 3840, 2160, "25/1", 80000, 100000);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(args.windows(2).any(|w| w == ["-pixel_format", "rgb48le"]));
+        assert!(args.windows(2).any(|w| w == ["-profile:v", "main10"]));
+        assert!(args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(args.iter().any(|a| a.contains("format=p010le")));
+        assert!(args.iter().any(|a| a == "-cq"));
+        assert!(!args.iter().any(|a| a == "-crf" || a == "-global_quality"));
+    }
+
+    #[test]
+    fn vaapi_uses_the_probed_device_and_uploads_converted_frames() {
+        let mut s = ExportSettings { format: Format::Hevc, hevc_bit_depth: 10, bitrate_mode: BitrateMode::Crf, ..Default::default() };
+        let args = encoding_args(&s, Backend::Vaapi("/dev/dri/renderD129"), 3840, 2160, "25/1", 80000, 100000);
+        let device = args.iter().position(|a| a == "-vaapi_device").unwrap();
+        assert_eq!(args[device + 1], "/dev/dri/renderD129");
+        assert!(device < args.iter().position(|a| a == "-i").unwrap());
+        assert!(args.iter().any(|a| a.ends_with("format=p010le,hwupload")));
+        assert!(args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
+        s.bitrate_mode = BitrateMode::Cbr;
+        let args = encoding_args(&s, Backend::Vaapi("/dev/dri/renderD129"), 3840, 2160, "25/1", 80000, 100000);
+        assert!(args.windows(2).any(|w| w == ["-rc_mode", "CBR"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "80000k"]));
+        assert!(!args.iter().any(|a| a == "-qp"));
+    }
+
+    #[test]
+    fn auto_falls_through_failed_drivers_but_does_not_retry_excluded_backend() {
+        let s = ExportSettings::default();
+        let mut tried = Vec::new();
+        let b = choose_with(&s, vec![Backend::NvidiaNvenc, Backend::IntelQsv, Backend::Libx265], &[], |b| {
+            tried.push(b);
+            if b == Backend::NvidiaNvenc { Err("driver missing".into()) } else { Ok(()) }
+        })
+        .unwrap();
+        assert_eq!(b, Some(Backend::IntelQsv));
+        assert_eq!(tried, vec![Backend::NvidiaNvenc, Backend::IntelQsv]);
+        tried.clear();
+        let b = choose_with(&s, vec![Backend::NvidiaNvenc, Backend::IntelQsv, Backend::Libx265], &[Backend::NvidiaNvenc, Backend::IntelQsv], |b| {
+            tried.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(b, Some(Backend::Libx265));
+        assert_eq!(tried, vec![Backend::Libx265]);
+    }
+
+    #[test]
+    fn explicit_driver_failure_is_not_reported_as_cpu_success() {
+        let s = ExportSettings { hevc_encoder: HevcEncoder::NvidiaNvenc, ..Default::default() };
+        let choices = probe::candidates(s.hevc_encoder, true, &[]);
+        let mut tried = Vec::new();
+        let err = choose_with(&s, choices, &[], |b| {
+            tried.push(b);
+            Err("session rejected".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("session rejected"));
+        assert_eq!(tried, vec![Backend::NvidiaNvenc]);
+    }
+
+    #[test]
+    fn cancellation_and_source_or_audio_errors_never_restart_encoding() {
+        let mut s = ExportSettings::default();
+        assert!(retryable(&s, Backend::NvidiaNvenc, &ExportError::Encode("FFmpeg HEVC: encoder failed".into())));
+        assert!(!retryable(&s, Backend::Libx265, &ExportError::Encode("FFmpeg HEVC: encoder failed".into())));
+        assert!(!retryable(&s, Backend::NvidiaNvenc, &ExportError::Cancelled));
+        assert!(!retryable(&s, Backend::NvidiaNvenc, &ExportError::Io("source missing".into())));
+        assert!(!retryable(&s, Backend::NvidiaNvenc, &ExportError::Encode("AAC encoder failed".into())));
+        s.hevc_encoder = HevcEncoder::NvidiaNvenc;
+        assert!(!retryable(&s, Backend::NvidiaNvenc, &ExportError::Encode("FFmpeg HEVC: encoder failed".into())));
+    }
+
     #[test]
     fn ffmpeg_command_respects_hevc_depth_and_mode() {
         let mut s = ExportSettings { format: Format::Hevc, ..Default::default() };

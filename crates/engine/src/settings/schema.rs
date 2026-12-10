@@ -260,6 +260,7 @@ pub(super) static CATEGORIES: &[Category] = &[
                     f("general.projectsOptDoubleClick", "+ Opt", Kind::Choice(PROJECT_OPEN), false),
                 ],
             ),
+            b("general.checkUpdatesOnStartup", "Automatically check for updates", false),
             b("general.showEventIndicator", "Show Event Indicator", false),
             b("general.showToolTips", "Show Tool Tips", true),
             sub("general.showRichToolTips", "Show Rich Tool Tips", Kind::Bool, "general.showToolTips", false),

@@ -974,6 +974,40 @@ mod tests {
     use crate::theme::ThemeKind;
 
     #[test]
+    fn dw_update_checkbox_exposes_its_name_and_works_with_keyboard() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        open(&mut app, "general").unwrap();
+        let mut now = 0.0;
+        let mut frame = |app: &mut FilmcraftApp, events| {
+            now += 0.1;
+            app.auto.begin_frame();
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    show(app, &ctx);
+                },
+            )
+        };
+        let out = frame(&mut app, vec![]);
+        let tree = out.platform_output.accesskit_update.expect("accessible settings tree");
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Automatically check for updates")));
+        let focus = app.auto.find("settings.general.checkUpdatesOnStartup").unwrap().response_id.unwrap();
+        ctx.memory_mut(|m| m.request_focus(focus));
+        let press = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+        assert_eq!(*get(&app.ui.settings.as_ref().unwrap().values, "general.checkUpdatesOnStartup"), json!(true));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
+    }
+
+    #[test]
     fn favorite_theme_star_and_shortcut_select_explicit_family() {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());

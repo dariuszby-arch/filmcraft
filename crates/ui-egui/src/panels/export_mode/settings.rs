@@ -522,7 +522,11 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                         }
                     });
                     row(ui, t, tl!("Encoder"), |ui| {
-                        let backends = [HevcEncoder::Auto, HevcEncoder::IntelQsv, HevcEncoder::Libx265, HevcEncoder::Platform];
+                        let mut backends = vec![HevcEncoder::Auto, HevcEncoder::IntelQsv, HevcEncoder::NvidiaNvenc];
+                        if cfg!(target_os = "linux") {
+                            backends.push(HevcEncoder::Vaapi);
+                        }
+                        backends.extend([HevcEncoder::Libx265, HevcEncoder::Platform]);
                         let labels: Vec<(String, bool)> = backends.iter().map(|b| (b.label().into(), true)).collect();
                         if let Some(i) = combo(ui, reg, "export.video.hevcEncoder", s.hevc_encoder.label(), &labels, 205.0) {
                             s.hevc_encoder = backends[i];
@@ -531,6 +535,9 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                             }
                         }
                     });
+                    if s.bitrate_mode == BitrateMode::Crf && s.hevc_encoder != HevcEncoder::Libx265 {
+                        ui.label(tl!("GPU quality values are not equivalent to CPU CRF."));
+                    }
                     if seq_hdr && !s.sdr {
                         ui.label(tl!("External FFmpeg HEVC currently needs SDR export enabled for an HDR sequence."));
                     }

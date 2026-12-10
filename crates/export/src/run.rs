@@ -82,7 +82,7 @@ pub(crate) fn export_here(project: &Arc<Project>, seq: ItemId, settings: &Export
     if settings.format == Format::Hevc
         && let Some(backend) = crate::timed(crate::Stage::Setup, || crate::external_hevc::select(settings))?
     {
-        return crate::external_hevc::export(project, seq, settings, sources, progress, backend);
+        return crate::external_hevc::export_with_fallback(project, seq, settings, sources, progress, backend);
     }
     if stepped(settings.format) {
         let mut ex = Exporter::new(project.clone(), seq, settings, progress)?;

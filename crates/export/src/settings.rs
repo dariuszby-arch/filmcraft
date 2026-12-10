@@ -93,6 +93,8 @@ pub enum HevcEncoder {
     #[default]
     Auto,
     IntelQsv,
+    NvidiaNvenc,
+    Vaapi,
     Libx265,
     Platform,
 }
@@ -100,8 +102,10 @@ pub enum HevcEncoder {
 impl HevcEncoder {
     pub fn label(self) -> &'static str {
         match self {
-            HevcEncoder::Auto => "Auto (Intel QSV / CPU)",
+            HevcEncoder::Auto => "Auto (GPU / CPU)",
             HevcEncoder::IntelQsv => "Intel Quick Sync (FFmpeg)",
+            HevcEncoder::NvidiaNvenc => "NVIDIA NVENC (FFmpeg)",
+            HevcEncoder::Vaapi => "VAAPI (FFmpeg)",
             HevcEncoder::Libx265 => "CPU libx265 (FFmpeg)",
             HevcEncoder::Platform => "Native (NVENC / VideoToolbox)",
         }

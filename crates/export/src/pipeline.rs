@@ -196,6 +196,15 @@ impl Pipeline {
     }
 
     pub fn new(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, hdr_out: bool) -> Result<Self> {
+        Self::with_renderer_limit(project, seq, settings, hdr_out, 4)
+    }
+
+    /// FFmpeg consumes one rendered frame at a time; spare compositors only consume VRAM.
+    pub(crate) fn new_serial(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, hdr_out: bool) -> Result<Self> {
+        Self::with_renderer_limit(project, seq, settings, hdr_out, 1)
+    }
+
+    fn with_renderer_limit(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, hdr_out: bool, renderer_limit: usize) -> Result<Self> {
         let q = project.sequence(seq).ok_or(ExportError::NoSequence)?;
         q.settings.validate().map_err(ExportError::Unsupported)?;
         settings.validate()?;
@@ -225,7 +234,7 @@ impl Pipeline {
         } else {
             // Four renderers: as fast as one per worker (measured on 16 threads, where more only
             // contend for memory bandwidth in the read-back), with a quarter of the GPU memory.
-            let count = rayon::current_num_threads().clamp(2, 4);
+            let count = rayon::current_num_threads().clamp(2, 4).min(renderer_limit);
             let mut list = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(r) = take_frame_renderer() {

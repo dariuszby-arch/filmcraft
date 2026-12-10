@@ -23,6 +23,24 @@ fn set(s: &mut Session, key: &str, value: Value) {
 }
 
 #[test]
+fn dw_update_checks_require_opt_in_and_survive_restart() {
+    let dir = tmp_dir("dw-update-checks");
+    let path = dir.join("preferences.json");
+    assert!(!Preferences::load(&path).general.check_updates_on_startup);
+    let mut session = Session { prefs_path: Some(path.clone()), ..Session::default() };
+    set(&mut session, "general.checkUpdatesOnStartup", json!(true));
+    assert!(Preferences::load(&path).general.check_updates_on_startup);
+    set(&mut session, "general.checkUpdatesOnStartup", json!(false));
+    assert!(!Preferences::load(&path).general.check_updates_on_startup);
+    // Existing profiles omit the new preference; they must remain opted out.
+    let mut old = serde_json::to_value(Preferences::default()).unwrap();
+    old["general"].as_object_mut().unwrap().remove("checkUpdatesOnStartup");
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(!Preferences::load(&path).general.check_updates_on_startup);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn interface_language_persists_and_rejects_hostile_values() {
     let dir = tmp_dir("interface-language");
     let path = dir.join("preferences.json");

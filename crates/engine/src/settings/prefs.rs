@@ -13,6 +13,8 @@ pub struct GeneralPrefs {
     pub interface_language: String,
     /// "At Startup": `showHome` (FilmCraft: the demo project), `openMostRecent`, `emptyProject`.
     pub at_startup: String,
+    /// DW builds check the main release only after an explicit opt-in.
+    pub check_updates_on_startup: bool,
     /// "When Opening a Project": `showOpenDialog` | `showHome`.
     pub when_opening_project: String,
     /// Bins ▸ Double-click / + Cmd / + Opt: `openInPlace` | `openNewTab` | `openNewWindow`.
@@ -39,6 +41,7 @@ impl Default for GeneralPrefs {
         Self {
             interface_language: "system".into(),
             at_startup: "showHome".into(),
+            check_updates_on_startup: false,
             when_opening_project: "showOpenDialog".into(),
             bins_double_click: "openInPlace".into(),
             bins_cmd_double_click: "openNewTab".into(),

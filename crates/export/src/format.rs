@@ -340,8 +340,8 @@ pub struct ExportSettings {
     /// byte-reproducible like the built-in encoder's (`determinism_tests`).
     #[serde(default)]
     pub hardware_encoding: HardwareEncoding,
-    /// External FFmpeg HEVC backend; Auto chooses Intel Quick Sync if a working
-    /// Main 10 session can be opened, otherwise the software libx265 encoder.
+    /// External FFmpeg HEVC backend. Auto probes the selected depth/rate mode:
+    /// Linux prefers NVIDIA, then VAAPI and QSV; Windows preserves QSV priority.
     #[serde(default)]
     pub hevc_encoder: HevcEncoder,
     /// HEVC Main (8) or Main 10 (10) for SDR BT.709. Kept separate from the
