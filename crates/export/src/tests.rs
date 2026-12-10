@@ -521,6 +521,8 @@ fn gpu_hook_scenarios() {
 
     reuse_scenario();
     precision_scenario();
+    #[cfg(target_os = "linux")]
+    direct_rgb48_scenario();
     crate::reset_frame_renderers_for_tests();
 }
 
@@ -816,4 +818,51 @@ mod apv_chroma {
             assert!(enc.encode(&EncoderFrame { width: 16, height: 8, rgba: &[], hdr: Some(&short), index: 0 }).is_err(), "{profile}");
         }
     }
+}
+
+/// Run inside gpu_hook_scenarios: the renderer registry is process-global.
+#[cfg(target_os = "linux")]
+fn direct_rgb48_scenario() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WRONG_SIZE: AtomicBool = AtomicBool::new(false);
+    struct DirectRenderer;
+    impl FrameRenderer for DirectRenderer {
+        fn caps(&self) -> filmcraft_render::plan::DeviceCaps {
+            filmcraft_render::plan::DeviceCaps::ALL
+        }
+        fn render(&mut self, _: &Project, _: ItemId, _: Tick, _: filmcraft_render::RenderOptions, _: &dyn SourceProvider) -> Option<filmcraft_render::Image> {
+            Some(filmcraft_render::Image::filled(320, 180, [0.4, 0.4, 0.4, 1.0]))
+        }
+        fn render_rgb48(
+            &mut self,
+            _: &Project,
+            _: ItemId,
+            _: Tick,
+            _: filmcraft_render::RenderOptions,
+            _: &dyn SourceProvider,
+        ) -> Option<(usize, usize, Vec<u8>)> {
+            let mut rgb = [0x34, 0x12].repeat(320 * 180 * 3);
+            rgb[6] = 0x35;
+            Some((if WRONG_SIZE.load(Ordering::Relaxed) { 319 } else { 320 }, 180, rgb))
+        }
+    }
+    crate::reset_frame_renderers_for_tests();
+    crate::register_frame_renderer(|| Some(Box::new(DirectRenderer) as Box<dyn FrameRenderer>));
+    let (p, seq, m) = project();
+    let mut settings = ExportSettings { format: Format::Hevc, hevc_bit_depth: 10, gpu_rendering: GpuRendering::Auto, ..Default::default() };
+    let pipe = crate::pipeline::Pipeline::new(p.clone(), seq, &settings, false).unwrap();
+    let rgb = pipe.frame_rgb48(0, &m);
+    assert_eq!(&rgb[..2], &[0x34, 0x12]);
+    assert_eq!(&rgb[6..8], &[0x35, 0x12], "direct output keeps distinct 16-bit levels");
+    assert_eq!(pipe.rgb48_direct_frames(), 1);
+    WRONG_SIZE.store(true, Ordering::Relaxed);
+    let fallback = pipe.frame_rgb48(0, &m);
+    assert_eq!(fallback.len(), 320 * 180 * 6);
+    assert_ne!(&fallback[..2], &[0x34, 0x12], "wrong dimensions must use the float path");
+    assert_eq!(pipe.rgb48_direct_frames(), 1);
+    WRONG_SIZE.store(false, Ordering::Relaxed);
+    settings.effects.video_limiter.enabled = true;
+    let limited = crate::pipeline::Pipeline::new(p, seq, &settings, false).unwrap();
+    assert_eq!(limited.frame_rgb48(0, &m), fallback, "default limiter keeps the reference output");
+    assert_eq!(limited.rgb48_direct_frames(), 0, "postprocessing must bypass the direct readback");
 }

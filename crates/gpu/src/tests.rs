@@ -965,3 +965,30 @@ fn output_readback_retires_after_failed_wait_and_recovers() {
     assert!(compositor.map_output_with_wait((u32::MAX, u32::MAX, 256), wait_mapped).is_none());
     assert_recovers(&mut compositor);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rgb48_readback_matches_float_readback_and_retires_failed_storage() {
+    let Some((dev, queue)) = device() else {
+        eprintln!("no GPU adapter; RGB48 map lifecycle not exercised");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &queue);
+    let frame = Arc::new(VideoFrame::rgba_f32(3, 1, vec![0.4, 0.2, 0.8, 1.0, 0.4005, 0.0, 1.0, 1.0, 0.1, 0.5, 0.7, 0.5]));
+    let plan = FramePlan::Layers { width: 3, height: 1, layers: vec![PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal)] };
+    let (w, h, floats) = c.render_export_prepared(&plan, None).unwrap();
+    let transfer = filmcraft_color::SdrTransfer::get();
+    let expected: Vec<u8> = floats
+        .chunks_exact(4)
+        .flat_map(|p| p[..3].iter().flat_map(|v| ((transfer.encode(v.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes()))
+        .collect();
+    let got = c.render_export_rgb48_prepared(&plan, None).unwrap();
+    assert_eq!(got, (w, h, expected));
+    let failed = c.map_rgb48_with_wait((w, h, 256), |dev, rx| {
+        wait_mapped(dev, rx)?;
+        None
+    });
+    assert!(failed.is_none());
+    assert!(c.accum_readback_buf.is_none());
+    assert_eq!(c.render_export_rgb48_prepared(&plan, None).unwrap(), got);
+}

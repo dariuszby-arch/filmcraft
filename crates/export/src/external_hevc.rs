@@ -87,9 +87,18 @@ fn ffmpeg_executable() -> Option<&'static Path> {
                 candidates.push(folder.join(if cfg!(windows) { "ffmpeg/bin/ffmpeg.exe" } else { "ffmpeg/bin/ffmpeg" }));
             }
             candidates.push(PathBuf::from("ffmpeg"));
-            candidates
-                .into_iter()
-                .find(|path| ffmpeg_process(path).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+            candidates.into_iter().find(|path| {
+                let Ok(out) = ffmpeg_process(path).arg("-version").output() else { return false };
+                if !out.status.success() {
+                    return false;
+                }
+                log::info!(
+                    "HEVC FFmpeg selected: {} ({})",
+                    path.display(),
+                    String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("version not reported")
+                );
+                true
+            })
         })
         .as_deref()
 }
@@ -432,6 +441,10 @@ pub(crate) fn export(
     }
     #[cfg(target_os = "linux")]
     {
+        let feed_started = std::time::Instant::now();
+        let decode_before = filmcraft_codecs::gop_stats();
+        let hw_before = filmcraft_codecs::hw::hw_stats();
+        let stages_before = crate::stage_times();
         let label = format!("{} / HEVC {}-bit", backend.label(), settings.hevc_bit_depth);
         let input_log = &video_log;
         let stats = feed::run(
@@ -466,6 +479,29 @@ pub(crate) fn export(
             stats.pipe.as_secs_f64(),
             stats.waiting_for_frame.as_secs_f64(),
             stats.backpressure.as_secs_f64()
+        );
+        let decoded = filmcraft_codecs::gop_stats() - decode_before;
+        let hw_after = filmcraft_codecs::hw::hw_stats();
+        let stage_seconds = |stage| {
+            let before = stages_before.iter().find(|(s, _)| *s == stage).map_or(0, |(_, ns)| *ns);
+            let after = crate::stage_times().into_iter().find(|(s, _)| *s == stage).map_or(0, |(_, ns)| ns);
+            after.saturating_sub(before) as f64 / 1e9
+        };
+        log::info!(
+            "HEVC Linux stages: output={}x{}@{}; feed_wall={:.3}s, render={:.3}s, cpu_rgb48={:.3}s, direct_rgb48_frames={}; process_decode={:.3}s, samples={}, frames={}, seeks={}, hw_frames={}, hw_fallbacks={}; process counters include concurrent jobs",
+            pipeline.w,
+            pipeline.h,
+            fps,
+            feed_started.elapsed().as_secs_f64(),
+            stage_seconds(crate::Stage::Render),
+            stage_seconds(crate::Stage::Convert),
+            pipeline.rgb48_direct_frames(),
+            decoded.decode_ns as f64 / 1e9,
+            decoded.decoded,
+            decoded.frames,
+            decoded.seeks,
+            hw_after.frames.saturating_sub(hw_before.frames),
+            hw_after.fallbacks.saturating_sub(hw_before.fallbacks)
         );
     }
     #[cfg(not(target_os = "linux"))]

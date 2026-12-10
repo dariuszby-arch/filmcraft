@@ -285,7 +285,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
 fn native_options(agent: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FilmCraft 0.20.2 DW3 GPU4")
+            .with_title("FilmCraft 0.20.2 DW3 GPU5")
             .with_inner_size([1600.0, 980.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
@@ -543,6 +543,18 @@ impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
         sources: &dyn filmcraft_render::SourceProvider,
     ) -> Option<filmcraft_render::Image> {
         self.0.render(project, seq, t, opts, sources)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_rgb48(
+        &mut self,
+        project: &filmcraft_project::Project,
+        seq: filmcraft_project::ItemId,
+        t: filmcraft_time::Tick,
+        opts: filmcraft_render::RenderOptions,
+        sources: &dyn filmcraft_render::SourceProvider,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        self.0.render_rgb48(project, seq, t, opts, sources)
     }
 
     fn caps(&self) -> filmcraft_render::plan::DeviceCaps {

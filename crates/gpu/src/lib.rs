@@ -43,6 +43,8 @@ pub mod export_renderer;
 pub mod fx;
 pub mod lut;
 pub mod mask;
+#[cfg(target_os = "linux")]
+mod rgb48;
 mod transition;
 pub use export_renderer::ExportRenderer;
 pub use lut::GpuLut;
@@ -1238,6 +1240,52 @@ impl GpuCompositor {
         let submission = self.queue.submit([enc.finish()]);
         export_renderer::timing::add_submit(t.elapsed());
         self.map_accumulator(size, submission)
+    }
+
+    /// Main10's existing RGB48 bytes, without allocating/widening a full RGBA f32 frame.
+    #[cfg(target_os = "linux")]
+    pub fn render_export_rgb48_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<u8>)> {
+        let t = std::time::Instant::now();
+        self.render_plan(plan, prep, true, false);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-rgb48-export") });
+        let dimensions = self.copy_accumulator(&mut enc)?;
+        let submission = self.queue.submit([enc.finish()]);
+        export_renderer::timing::add_submit(t.elapsed());
+        self.map_rgb48_with_wait(dimensions, |device, rx| wait_submission_mapped(device, Some(submission), rx))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn map_rgb48_with_wait(
+        &mut self,
+        (w, h, row): (u32, u32, u32),
+        wait: impl FnOnce(&wgpu::Device, &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) -> Option<()>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let t = std::time::Instant::now();
+        let (buf, capacity) = self.accum_readback_buf.take()?;
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        wait(&self.device, &rx)?;
+        let map_elapsed = t.elapsed();
+        export_renderer::timing::add_map_wait(map_elapsed);
+        let t = std::time::Instant::now();
+        let data = slice.get_mapped_range().ok()?;
+        let out = rgb48::convert(&data, w as usize, h as usize, row as usize);
+        drop(data);
+        buf.unmap();
+        let out = out?;
+        self.accum_readback_buf = Some((buf, capacity));
+        export_renderer::timing::add_convert(t.elapsed());
+        log::debug!(
+            "GPU RGB48 readback {}x{}: wait={:.3}ms, fused_convert={:.3}ms",
+            w,
+            h,
+            map_elapsed.as_secs_f64() * 1000.0,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        Some((w, h, out))
     }
 
     /// Run the effect stage of a layer alone: `frame` decoded into its working image and `fx`

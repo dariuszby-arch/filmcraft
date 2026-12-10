@@ -154,6 +154,8 @@ pub(crate) struct Pipeline {
     trim_pool: bool,
     /// SDR exports needing no float postprocessing may read final bytes on the GPU.
     rgba8_direct: bool,
+    #[cfg(target_os = "linux")]
+    rgb48_direct_frames: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Pipeline {
@@ -262,6 +264,8 @@ impl Pipeline {
             drop_frame: q.settings.drop_frame,
             trim_pool: !settings.part_of_batch,
             rgba8_direct,
+            #[cfg(target_os = "linux")]
+            rgb48_direct_frames: std::sync::atomic::AtomicU64::new(0),
             project: project.clone(),
             seq,
             rate: r.rate,
@@ -382,12 +386,38 @@ impl Pipeline {
     /// Keep the floating point compositor output until the final RGB48 conversion.
     /// RGB48 is passed to FFmpeg without an intermediate RGBA8 quantisation.
     pub fn frame_rgb48(&self, f: i64, sources: &dyn SourceProvider) -> Vec<u8> {
+        #[cfg(target_os = "linux")]
+        if self.rgba8_direct && !self.effects.video_limiter.enabled {
+            let t = self.rate.tick_of(f);
+            let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps));
+            if let Some(pool) = pool {
+                let asked = web_time::Instant::now();
+                let got = crate::timed(crate::Stage::Render, || {
+                    pool.with(|r| {
+                        crate::note_lock_wait(asked.elapsed());
+                        r.render_rgb48(&self.project, self.seq, t, self.opts, sources)
+                    })
+                    .flatten()
+                });
+                let (w, h) = (self.w as usize, self.h as usize);
+                if let Some((_, _, rgb)) = got.filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == w.saturating_mul(h).saturating_mul(6)) {
+                    note_gpu_frame();
+                    self.rgb48_direct_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return rgb;
+                }
+            }
+        }
         let img = crate::timed(crate::Stage::Render, || self.render_float(f, sources));
         let lim = &self.effects.video_limiter;
         let limiter = lim.enabled.then_some((lim.min_percent, lim.max_percent));
         let rgb = crate::timed(crate::Stage::Convert, || image_to_rgb48(&img, limiter));
         filmcraft_frame::pool::recycle_f32(img.px);
         rgb
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rgb48_direct_frames(&self) -> u64 {
+        self.rgb48_direct_frames.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Fit the rendered picture into the output frame.

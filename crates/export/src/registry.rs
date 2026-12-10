@@ -128,6 +128,21 @@ pub trait FrameRenderer: Send {
     /// on the export's own thread instead of on the CPU inside the renderer.
     fn caps(&self) -> filmcraft_render::plan::DeviceCaps;
 
+    /// Opaque SDR RGB48, matching the float renderer followed by the export's 16-bit
+    /// transfer and quantisation. Optional: `None` retains the float/reference path.
+    /// Unlike RGBA8 this entry point must preserve precision below eight bits.
+    #[cfg(target_os = "linux")]
+    fn render_rgb48(
+        &mut self,
+        _project: &Project,
+        _seq: ItemId,
+        _t: Tick,
+        _opts: filmcraft_render::RenderOptions,
+        _sources: &dyn SourceProvider,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        None
+    }
+
     /// The frame as [`render`](Self::render) followed by
     /// [`over_black_rgba8`](filmcraft_render::Image::over_black_rgba8) would give it: opaque 8-bit
     /// sRGB RGBA at the render size, `(width, height, pixels)`. The export asks for this instead

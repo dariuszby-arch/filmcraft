@@ -274,6 +274,18 @@ impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
         self.0.render(project, seq, t, opts, sources)
     }
 
+    #[cfg(target_os = "linux")]
+    fn render_rgb48(
+        &mut self,
+        project: &filmcraft_project::Project,
+        seq: filmcraft_project::ItemId,
+        t: filmcraft_time::Tick,
+        opts: filmcraft_render::RenderOptions,
+        sources: &dyn filmcraft_render::SourceProvider,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        self.0.render_rgb48(project, seq, t, opts, sources)
+    }
+
     fn caps(&self) -> filmcraft_render::plan::DeviceCaps {
         self.0.caps()
     }

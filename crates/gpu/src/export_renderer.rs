@@ -150,6 +150,41 @@ impl ExportRenderer {
         self.compositor.caps()
     }
 
+    /// The same float accumulator as `render`, fused directly into RGB48 on readback.
+    /// CPU-image plans decline so the export retains its existing reference path.
+    #[cfg(target_os = "linux")]
+    pub fn render_rgb48(
+        &mut self,
+        project: &Project,
+        seq: ItemId,
+        t: Tick,
+        opts: RenderOptions,
+        sources: &dyn SourceProvider,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let started = std::time::Instant::now();
+        let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
+        let planned = started.elapsed();
+        if matches!(plan, FramePlan::Image(_)) || device_failed() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
+        let prepared = started.elapsed();
+        let started = std::time::Instant::now();
+        let (w, h, rgb) = self.compositor.render_export_rgb48_prepared(&plan, Some(&prep))?;
+        if device_failed() {
+            return None;
+        }
+        timing::add_frame();
+        log::debug!(
+            "GPU RGB48 pipeline: plan_and_source={:.3}ms, prepare={:.3}ms, composite_and_readback={:.3}ms",
+            planned.as_secs_f64() * 1000.0,
+            prepared.as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Some((w as usize, h as usize, rgb))
+    }
+
     /// One frame as `render_sequence` would return it (premultiplied linear-light RGBA at the
     /// render size), or `None` when this frame must go to the CPU renderer.
     pub fn render(&mut self, project: &Project, seq: ItemId, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider) -> Option<Image> {
