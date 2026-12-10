@@ -308,6 +308,8 @@ impl Pipeline {
             None => {
                 if self.renderer.is_some() {
                     note_gpu_fallback();
+                    #[cfg(target_os = "linux")]
+                    log::debug!("Export frame {f}: CPU rendering (unsupported plan or GPU decline)");
                 }
                 filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources)
             }

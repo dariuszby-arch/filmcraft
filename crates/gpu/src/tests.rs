@@ -894,6 +894,29 @@ fn readback_rows_convert_like_each_half() {
     assert!(!f16_rows_to_f32(&bytes, &mut short, 0, row));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn parallel_readback_preserves_every_half_and_checks_the_final_partial_chunk() {
+    let (width, height) = (256usize, 197usize);
+    let row = width * 8 + 256;
+    let mut bytes = vec![0xAAu8; row * height];
+    for y in 0..height {
+        for x in 0..width * 4 {
+            let h = (y * width * 4 + x) as u16;
+            bytes[y * row + x * 2..y * row + x * 2 + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    let mut serial = vec![0f32; width * height * 4];
+    assert!(f16_rows_to_f32_serial(&bytes, &mut serial, width, row));
+    for workers in [1, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        let mut parallel = vec![0f32; serial.len()];
+        assert!(pool.install(|| f16_rows_to_f32(&bytes, &mut parallel, width, row)));
+        assert!(parallel.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(!pool.install(|| f16_rows_to_f32(&bytes[..row * (height - 1) + width * 8 - 1], &mut parallel, width, row)));
+    }
+}
+
 #[test]
 fn output_readback_retires_after_failed_wait_and_recovers() {
     let Some((dev, q)) = device() else {

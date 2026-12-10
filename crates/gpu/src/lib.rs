@@ -1365,7 +1365,8 @@ impl GpuCompositor {
             let _ = tx.send(r);
         });
         wait(&self.device, &rx)?;
-        export_renderer::timing::add_map_wait(t.elapsed());
+        let map_elapsed = t.elapsed();
+        export_renderer::timing::add_map_wait(map_elapsed);
         let t = std::time::Instant::now();
         let (width, row) = (w as usize, row as usize);
         let mut out = filmcraft_frame::pool::take_f32_overwritten(width.checked_mul(h as usize)?.checked_mul(4)?);
@@ -1379,6 +1380,14 @@ impl GpuCompositor {
         buf.unmap();
         self.accum_readback_buf = Some((buf, capacity));
         export_renderer::timing::add_convert(t.elapsed());
+        #[cfg(target_os = "linux")]
+        log::debug!(
+            "GPU float readback {}x{}: wait={:.3}ms, half_to_float={:.3}ms",
+            w,
+            h,
+            map_elapsed.as_secs_f64() * 1000.0,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
         Some((w, h, out))
     }
 
@@ -1542,6 +1551,21 @@ impl GpuCompositor {
 /// Convert read-back `Rgba16Float` rows (`row` bytes apart, `width` pixels each) into `out` as
 /// f32; false when a row is missing (the caller then renders the frame on the CPU).
 fn f16_rows_to_f32(bytes: &[u8], out: &mut [f32], width: usize, row: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    if out.len() >= 128 * 1024 && width > 0 {
+        // Keep bulk reads from mapped memory. Convert cached rows independently, rather than
+        // widening a 4K accumulator on one core before Main10's RGB48 conversion can start.
+        let Some(chunk) = width.checked_mul(4).and_then(|n| n.checked_mul(16)) else { return false };
+        return out.par_chunks_mut(chunk).enumerate().all(|(i, part)| {
+            let Some(start) = i.checked_mul(16).and_then(|y| y.checked_mul(row)) else { return false };
+            let Some(src) = bytes.get(start..) else { return false };
+            f16_rows_to_f32_serial(src, part, width, row)
+        });
+    }
+    f16_rows_to_f32_serial(bytes, out, width, row)
+}
+
+fn f16_rows_to_f32_serial(bytes: &[u8], out: &mut [f32], width: usize, row: usize) -> bool {
     let row_len = width.saturating_mul(4);
     if row_len == 0 {
         return false;

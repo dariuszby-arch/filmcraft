@@ -49,6 +49,8 @@ impl Backend {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod feed;
 mod probe;
 
 /// Run FFmpeg without a visible console on Windows. FilmCraft is a GUI app;
@@ -415,6 +417,10 @@ pub(crate) fn export(
     if settings.gpu_rendering == crate::GpuRendering::Auto && !pipeline.gpu_effect_stage_available() {
         warnings.push("GPU rendering was requested, but no GPU effect stage is available; grading uses the CPU".into());
     }
+    #[cfg(target_os = "linux")]
+    if backend.hardware() && settings.gpu_rendering == crate::GpuRendering::Off {
+        warnings.push("Hardware video encoding is active, but GPU effect rendering is disabled in this export".into());
+    }
     for warning in &warnings {
         log::warn!("{warning}");
     }
@@ -424,6 +430,45 @@ pub(crate) fn export(
         let effects = if pipeline.gpu_effect_stage_available() { "GPU effect stage ready" } else { "CPU effects" };
         progress.set_status(format!("Encoding {} frames (HEVC {}-bit / {} / {effects})", frames, settings.hevc_bit_depth, backend.label()));
     }
+    #[cfg(target_os = "linux")]
+    {
+        let label = format!("{} / HEVC {}-bit", backend.label(), settings.hevc_bit_depth);
+        let input_log = &video_log;
+        let stats = feed::run(
+            f0..f1,
+            progress,
+            &label,
+            |f| {
+                let frame = if settings.hevc_bit_depth == 10 {
+                    pipeline.frame_rgb48(f, sources)
+                } else {
+                    crate::timed(crate::Stage::Render, || pipeline.frame(f, sources).0)
+                };
+                if filmcraft_media::pending::take() {
+                    return Err(ExportError::Io("source media is pending; external FFmpeg requires a local ready source".into()));
+                }
+                Ok(frame)
+            },
+            move |bytes| {
+                input.write_all(bytes).map_err(|e| {
+                    let detail = fs::read_to_string(input_log).unwrap_or_default();
+                    ExportError::Encode(format!("FFmpeg input pipe: {e}; {}", detail.trim()))
+                })
+            },
+            || {
+                let _ = process.0.kill();
+            },
+        )?;
+        log::info!(
+            "HEVC Linux feed: frames={}, render={:.3}s, pipe={:.3}s, waiting_for_frame={:.3}s, backpressure={:.3}s; at most two host frames, one compositor",
+            stats.frames,
+            stats.render.as_secs_f64(),
+            stats.pipe.as_secs_f64(),
+            stats.waiting_for_frame.as_secs_f64(),
+            stats.backpressure.as_secs_f64()
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     for f in f0..f1 {
         if progress.cancel.load(Ordering::Relaxed) {
             return Err(ExportError::Cancelled);
@@ -439,6 +484,7 @@ pub(crate) fn export(
         })?;
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(not(target_os = "linux"))]
     drop(input);
     let status = crate::timed(crate::Stage::Finish, || process.0.wait()).map_err(|e| ExportError::Io(e.to_string()))?;
     if !status.success() {
