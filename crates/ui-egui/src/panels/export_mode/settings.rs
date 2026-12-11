@@ -16,7 +16,14 @@ const LABEL_W: f32 = 132.0;
 /// A labelled settings row.
 fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(LABEL_W, 20.0), egui::Label::new(egui::RichText::new(label).color(t.text_dim).size(12.0)).truncate());
+        let caption = ui.add_sized(vec2(LABEL_W, 20.0), egui::Label::new(egui::RichText::new(label).color(t.text_dim).size(12.0)).truncate());
+        #[cfg(target_os = "linux")]
+        if label == tl!("Color conversion") || label == tl!("Conversion GPU") {
+            caption.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, caption.enabled(), label));
+            crate::widgets::accessible_name(caption.clone(), label);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = caption;
         add(ui)
     })
     .inner
