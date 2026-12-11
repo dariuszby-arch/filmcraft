@@ -112,6 +112,34 @@ impl HevcEncoder {
     }
 }
 
+/// Optional Linux Main10 colour conversion. The reference CPU path remains the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HevcColorConversion {
+    #[default]
+    Cpu,
+    Vulkan,
+}
+
+/// Vendor selector passed as one FFmpeg argument, never interpreted by a shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HevcVulkanDevice {
+    #[default]
+    Auto,
+    Nvidia,
+    Intel,
+}
+
+impl HevcVulkanDevice {
+    pub fn selector(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Nvidia => "NVIDIA",
+            Self::Intel => "Intel",
+        }
+    }
+}
+
 /// Whether the picture of an export may be composited on the GPU (`filmcraft-gpu`'s off-screen
 /// compositor) instead of the CPU reference renderer. Auto = use the GPU when the app registered
 /// a GPU frame renderer and the machine has an adapter; the CPU result is the fallback either

@@ -69,6 +69,21 @@ struct Uploaded {
     _pixels: PixelData,
 }
 
+impl Uploaded {
+    fn payload_bytes(&self, width: u32, height: u32) -> usize {
+        let pixels = (width as usize).saturating_mul(height as usize);
+        match self.kind {
+            0 => pixels.saturating_mul(4),
+            1 => pixels.saturating_mul(8),
+            _ => {
+                let chroma = (self.chroma.0 as usize).saturating_mul(self.chroma.1 as usize).saturating_mul(2);
+                let alpha = if self.alpha_scale > 0.0 { pixels } else { 0 };
+                pixels.saturating_add(chroma).saturating_add(alpha).saturating_mul(if self.code_scale == 255.0 { 1 } else { 2 })
+            }
+        }
+    }
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -90,6 +105,7 @@ pub struct GpuCompositor {
     /// Staging buffer of [`render_export_rgba8_prepared`](Self::render_export_rgba8_prepared).
     output_readback_buf: Option<(wgpu::Buffer, u64)>,
     uploads: HashMap<(usize, u32, u32), Uploaded>,
+    upload_budget: Option<usize>,
     clock: u64,
     dummy: wgpu::TextureView,
     /// The effect stage (None on devices without compute shaders or storage textures: layers
@@ -540,6 +556,7 @@ impl GpuCompositor {
             accum_readback_buf: None,
             output_readback_buf: None,
             uploads: HashMap::new(),
+            upload_budget: None,
             clock: 0,
             dummy,
             fx,
@@ -558,6 +575,17 @@ impl GpuCompositor {
     /// textures): pass it to [`prepare_with`].
     pub fn uploads_raw_16bit(&self) -> bool {
         self.raw16
+    }
+
+    /// Limit cached texture payloads, retaining a single oversized current frame so a low
+    /// cache budget cannot silently remove a layer. In-flight commands retain their resources.
+    pub fn set_upload_cache_budget(&mut self, bytes: usize) {
+        self.upload_budget = Some(bytes.max(1));
+        self.evict_uploads();
+    }
+
+    pub fn retained_upload_bytes(&self) -> usize {
+        self.uploads.iter().map(|((_, w, h), u)| u.payload_bytes(*w, *h)).fold(0usize, usize::saturating_add)
     }
 
     fn target(
@@ -717,16 +745,22 @@ impl GpuCompositor {
             }
         };
         self.uploads.insert(key, up);
-        self.evict_uploads();
+        if self.upload_budget.is_none() {
+            self.evict_uploads();
+        }
         key
     }
 
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
     fn evict_uploads(&mut self) {
-        if self.uploads.len() > 24 {
+        if self.uploads.len() > 24 || self.upload_budget.is_some_and(|budget| self.retained_upload_bytes() > budget) {
             let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().map(|(k, u)| (u.last_used, *k)).collect();
             v.sort_unstable();
-            for (_, k) in v.into_iter().take(self.uploads.len() - 24) {
+            for (_, k) in v {
+                let over = self.uploads.len() > 24 || self.upload_budget.is_some_and(|budget| self.retained_upload_bytes() > budget);
+                if !over || self.uploads.len() <= 1 {
+                    break;
+                }
                 self.uploads.remove(&k);
             }
         }
@@ -1015,6 +1049,11 @@ impl GpuCompositor {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("layer"), layout, entries: &entries });
             bind_groups.push((bg, region));
         }
+        // Every layer now owns its texture views through a bind group. Budget eviction
+        // before this point would turn an earlier layer into transparent dummy texels.
+        if self.upload_budget.is_some() {
+            self.evict_uploads();
+        }
         if let Some(f) = self.fx.as_mut() {
             f.end_frame();
         }
@@ -1295,6 +1334,9 @@ impl GpuCompositor {
         let key = self.upload(frame, None);
         let src = self.src_info(frame, key)?;
         let views = self.uploads.get(&key)?.views.clone();
+        if self.upload_budget.is_some() {
+            self.evict_uploads();
+        }
         let (w, h) = (fx.size.0.max(1), fx.size.1.max(1));
         let su = Self::fx_source_uniforms(&src, frame, fx);
         let sbuf = self.uniform_buffer(&su);

@@ -263,6 +263,11 @@ fn format_for(path: &str) -> Option<&'static str> {
 struct GpuFrameRenderer(filmcraft_gpu::ExportRenderer);
 
 impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
+    #[cfg(target_os = "linux")]
+    fn set_upload_cache_budget(&mut self, bytes: usize) {
+        self.0.set_upload_cache_budget(bytes);
+    }
+
     fn render(
         &mut self,
         project: &filmcraft_project::Project,

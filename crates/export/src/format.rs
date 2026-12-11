@@ -348,6 +348,12 @@ pub struct ExportSettings {
     /// H.264 profile and from HDR source selection.
     #[serde(default = "default_hevc_bit_depth")]
     pub hevc_bit_depth: u8,
+    /// Experimental GPU colour conversion for external Linux NVENC Main10. Unsupported
+    /// requests retain CPU conversion and report the reason; encoding backend stays separate.
+    #[serde(default)]
+    pub hevc_color_conversion: super::HevcColorConversion,
+    #[serde(default)]
+    pub hevc_vulkan_device: super::HevcVulkanDevice,
     /// Composite the exported frames on the GPU instead of the CPU reference renderer (Export ▸
     /// GPU rendering: Auto / Off, Off by default). Off = the CPU reference renderer exactly.
     #[serde(default)]
@@ -470,6 +476,8 @@ impl Default for ExportSettings {
             hardware_encoding: HardwareEncoding::default(),
             hevc_encoder: HevcEncoder::default(),
             hevc_bit_depth: default_hevc_bit_depth(),
+            hevc_color_conversion: super::HevcColorConversion::default(),
+            hevc_vulkan_device: super::HevcVulkanDevice::default(),
             gpu_rendering: GpuRendering::Off,
             max_bitrate_kbps: None,
             adaptive_bitrate: None,

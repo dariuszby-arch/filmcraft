@@ -992,3 +992,37 @@ fn rgb48_readback_matches_float_readback_and_retires_failed_storage() {
     assert!(c.accum_readback_buf.is_none());
     assert_eq!(c.render_export_rgb48_prepared(&plan, None).unwrap(), got);
 }
+
+#[test]
+fn upload_budget_evicts_old_payloads_without_removing_drawn_layers() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; upload cache drawing not exercised");
+        return;
+    };
+    let mut c = GpuCompositor::new(&device, &queue);
+    let source = |rgba: [u8; 4]| Arc::new(VideoFrame::rgba8(16, 16, rgba.repeat(16 * 16)));
+    let red = source([255, 0, 0, 255]);
+    let blue = source([0, 0, 255, 255]);
+    let green = source([0, 255, 0, 255]);
+    c.set_upload_cache_budget(16 * 16 * 4);
+    let plan = FramePlan::Layers {
+        width: 48,
+        height: 16,
+        layers: vec![
+            PlanLayer::new(red, Affine::IDENTITY, 1.0, Blend::Normal),
+            PlanLayer::new(blue, Affine::translate(16.0, 0.0), 1.0, Blend::Normal),
+            PlanLayer::new(green, Affine::translate(32.0, 0.0), 1.0, Blend::Normal),
+        ],
+    };
+    c.composite(&plan);
+    let (_, _, pixels) = c.read_output().unwrap();
+    for (x, rgb) in [(8, [255, 0, 0]), (24, [0, 0, 255]), (40, [0, 255, 0])] {
+        assert_eq!(pixels[(8 * 48 + x) * 4..(8 * 48 + x) * 4 + 3], rgb);
+    }
+    assert!(c.retained_upload_bytes() <= 16 * 16 * 4);
+    assert_eq!(c.uploads.len(), 1);
+    c.set_upload_cache_budget(1);
+    c.composite(&plan);
+    assert_eq!(c.read_output().unwrap().2, pixels, "an oversized current layer still renders");
+    assert_eq!(c.uploads.len(), 1);
+}

@@ -240,6 +240,12 @@ impl Pipeline {
             let mut list = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(r) = take_frame_renderer() {
+                    #[cfg(target_os = "linux")]
+                    let mut r = r;
+                    #[cfg(target_os = "linux")]
+                    if settings.format == crate::Format::Hevc && settings.hevc_color_conversion == crate::HevcColorConversion::Vulkan {
+                        r.set_upload_cache_budget(128 * 1024 * 1024);
+                    }
                     list.push(r);
                 } else {
                     break;

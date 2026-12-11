@@ -52,6 +52,55 @@ impl Backend {
 #[cfg(target_os = "linux")]
 mod feed;
 mod probe;
+#[cfg(target_os = "linux")]
+mod vulkan;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorPath {
+    Cpu,
+    #[cfg(target_os = "linux")]
+    Vulkan(&'static str),
+}
+
+impl ColorPath {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU colour conversion",
+            #[cfg(target_os = "linux")]
+            Self::Vulkan(_) => "GPU colour conversion (experimental)",
+        }
+    }
+
+    fn is_gpu(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn device_args(self) -> Vec<String> {
+        match self {
+            Self::Cpu => Vec::new(),
+            Self::Vulkan(device) => vec!["-init_hw_device".into(), format!("vulkan=fc_vk:{device}"), "-filter_hw_device".into(), "fc_vk".into()],
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn configure_output(self, args: &mut [String]) -> Result<()> {
+        if matches!(self, Self::Vulkan(_)) {
+            let index = args
+                .iter()
+                .position(|v| v == "-vf")
+                .and_then(|i| i.checked_add(1))
+                .ok_or_else(|| ExportError::Unsupported("GPU colour conversion needs a video filter".into()))?;
+            let filter = args.get_mut(index).ok_or_else(|| ExportError::Unsupported("Missing colour conversion filter".into()))?;
+            *filter = vulkan::FILTER.into();
+        }
+        Ok(())
+    }
+}
+
+fn retry_color(color: ColorPath, video_pending: bool, cancelled: bool, error: &ExportError) -> bool {
+    color.is_gpu() && video_pending && !cancelled && matches!(error, ExportError::Encode(_))
+}
 
 /// Run FFmpeg without a visible console on Windows. FilmCraft is a GUI app;
 /// CREATE_NO_WINDOW suppresses the transient and long-lived console windows
@@ -372,6 +421,7 @@ pub(crate) fn export_with_fallback(
     }
 }
 
+/// Colour fallback stays on the same encoder, including explicit NVENC selections.
 pub(crate) fn export(
     project: &Arc<Project>,
     seq: ItemId,
@@ -380,6 +430,68 @@ pub(crate) fn export(
     progress: &Progress,
     backend: Backend,
 ) -> Result<Report> {
+    let wall = std::time::Instant::now();
+    let mut warnings = Vec::new();
+    #[cfg(target_os = "linux")]
+    let color = if settings.hevc_color_conversion == crate::HevcColorConversion::Vulkan {
+        let sequence = project.sequence(seq).ok_or(ExportError::NoSequence)?;
+        let resolved = settings.resolve(sequence.settings.width, sequence.settings.height, sequence.settings.frame_rate, sequence.settings.sample_rate);
+        match vulkan::select(settings, backend, (resolved.width, resolved.height), &progress.cancel) {
+            Ok(color) => color,
+            Err(reason) => {
+                if progress.cancel.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                let why = format!("GPU colour conversion unavailable; using CPU colour conversion with {}: {reason}", backend.label());
+                log::warn!("{why}");
+                warnings.push(why);
+                ColorPath::Cpu
+            }
+        }
+    } else {
+        ColorPath::Cpu
+    };
+    #[cfg(not(target_os = "linux"))]
+    let color = {
+        if settings.hevc_color_conversion == crate::HevcColorConversion::Vulkan {
+            warnings.push("GPU colour conversion is only available on Linux; using CPU colour conversion".into());
+        }
+        ColorPath::Cpu
+    };
+    log::info!("HEVC colour conversion: requested={:?}, selected={}, device={:?}", settings.hevc_color_conversion, color.label(), settings.hevc_vulkan_device);
+    let video_pending = std::cell::Cell::new(true);
+    let result = export_attempt(project, seq, settings, sources, progress, backend, (color, &video_pending));
+    let mut report = match result {
+        Err(error) if retry_color(color, video_pending.get(), progress.cancel.load(Ordering::Relaxed), &error) => {
+            let why = format!("GPU colour conversion failed; retrying CPU colour conversion with {}: {error}", backend.label());
+            log::warn!("{why}");
+            progress.set_status(why.clone());
+            warnings.push(why);
+            video_pending.set(true);
+            export_attempt(project, seq, settings, sources, progress, backend, (ColorPath::Cpu, &video_pending))?
+        }
+        other => other?,
+    };
+    report.warnings.splice(0..0, warnings);
+    report.seconds = wall.elapsed().as_secs_f64();
+    report.render_fps = report.frames as f64 / report.seconds.max(1e-6);
+    if !settings.part_of_batch {
+        progress.set_status(format!("HEVC export completed in {:.1}s", report.seconds));
+    }
+    log::info!("HEVC export wall time including colour setup/retry: {:.3}s", report.seconds);
+    Ok(report)
+}
+
+fn export_attempt(
+    project: &Arc<Project>,
+    seq: ItemId,
+    settings: &ExportSettings,
+    sources: &dyn SourceProvider,
+    progress: &Progress,
+    backend: Backend,
+    (color, video_pending): (ColorPath, &std::cell::Cell<bool>),
+) -> Result<Report> {
+    log::info!("HEVC colour conversion attempt: selected={}, encoder={}", color.label(), backend.label());
     if settings.has_audio() && settings.audio_codec() != crate::AudioCodec::Aac {
         return Err(ExportError::Unsupported("FFmpeg HEVC export currently supports AAC audio only; choose AAC in Audio settings".into()));
     }
@@ -412,7 +524,16 @@ pub(crate) fn export(
     let video = dir.path("video.mp4");
     let video_log = dir.path("video.log");
     let mut command = ffmpeg_command()?;
-    command.args(encoding_args(settings, backend, pipeline.w, pipeline.h, &fps, bitrate.target_kbps, bitrate.max_kbps));
+    let args = encoding_args(settings, backend, pipeline.w, pipeline.h, &fps, bitrate.target_kbps, bitrate.max_kbps);
+    #[cfg(target_os = "linux")]
+    let args = {
+        let mut args = args;
+        let global = color.device_args();
+        args.splice(0..0, global);
+        color.configure_output(&mut args)?;
+        args
+    };
+    command.args(args);
     command.arg(&video);
     command.stdin(Stdio::piped()).stdout(Stdio::null());
     command.stderr(Stdio::from(File::create(&video_log).map_err(|e| ExportError::Io(e.to_string()))?));
@@ -445,7 +566,12 @@ pub(crate) fn export(
         let decode_before = filmcraft_codecs::gop_stats();
         let hw_before = filmcraft_codecs::hw::hw_stats();
         let stages_before = crate::stage_times();
-        let label = format!("{} / HEVC {}-bit", backend.label(), settings.hevc_bit_depth);
+        let mut memory = if color.is_gpu() {
+            Some(vulkan::MemoryMonitor::start().map_err(|why| ExportError::Encode(format!("GPU colour conversion: {why}")))?)
+        } else {
+            None
+        };
+        let label = format!("{} / HEVC {}-bit / {}", backend.label(), settings.hevc_bit_depth, color.label());
         let input_log = &video_log;
         let stats = feed::run(
             f0..f1,
@@ -459,6 +585,9 @@ pub(crate) fn export(
                 };
                 if filmcraft_media::pending::take() {
                     return Err(ExportError::Io("source media is pending; external FFmpeg requires a local ready source".into()));
+                }
+                if let Some(memory) = memory.as_mut() {
+                    memory.check()?;
                 }
                 Ok(frame)
             },
@@ -480,6 +609,9 @@ pub(crate) fn export(
             stats.waiting_for_frame.as_secs_f64(),
             stats.backpressure.as_secs_f64()
         );
+        if let Some(memory) = &memory {
+            memory.log();
+        }
         let decoded = filmcraft_codecs::gop_stats() - decode_before;
         let hw_after = filmcraft_codecs::hw::hw_stats();
         let stage_seconds = |stage| {
@@ -527,6 +659,8 @@ pub(crate) fn export(
         let why = fs::read_to_string(&video_log).unwrap_or_else(|_| "no encoder error details".into());
         return Err(ExportError::Encode(format!("FFmpeg HEVC: {}", why.trim())));
     }
+    // From here on audio, mux and output failures must never trigger a colour-conversion retry.
+    video_pending.set(false);
     if backend.hardware() {
         crate::note_hw_encode_session();
         for _ in 0..frames {
@@ -682,5 +816,48 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-profile:v" && w[1] == "main"));
         assert!(args.windows(2).any(|w| w[0] == "-pixel_format" && w[1] == "rgba"));
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "5000k"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod color_tests {
+    use super::*;
+
+    #[test]
+    fn color_retry_does_not_retry_source_audio_or_cancelled_exports() {
+        let error = ExportError::Encode("filter initialization failed".into());
+        let gpu = ColorPath::Vulkan("NVIDIA");
+        assert!(retry_color(gpu, true, false, &error));
+        assert!(!retry_color(ColorPath::Cpu, true, false, &error));
+        assert!(!retry_color(gpu, false, false, &error));
+        assert!(!retry_color(gpu, true, true, &error));
+        assert!(!retry_color(gpu, true, false, &ExportError::Cancelled));
+        assert!(!retry_color(gpu, true, false, &ExportError::Io("source offline".into())));
+    }
+
+    #[test]
+    fn gpu_conversion_replaces_only_the_color_stage_and_keeps_manual_nvenc() {
+        let s = ExportSettings { format: Format::Hevc, hevc_bit_depth: 10, hevc_encoder: HevcEncoder::NvidiaNvenc, ..Default::default() };
+        let reference = output_args(&s, Backend::NvidiaNvenc, 20_000, 30_000);
+        let mut gpu = reference.clone();
+        ColorPath::Vulkan("Intel").configure_output(&mut gpu).unwrap();
+        assert_eq!(gpu.len(), reference.len());
+        let stage = reference.iter().position(|v| v == "-vf").unwrap() + 1;
+        for (i, (a, b)) in reference.iter().zip(&gpu).enumerate() {
+            if i != stage {
+                assert_eq!(a, b);
+            }
+        }
+        assert!(!gpu[stage].contains("scale="));
+        assert!(!gpu[stage].contains("lut="));
+        assert!(gpu[stage].contains("format=p010le"));
+        assert!(gpu.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(gpu.windows(2).any(|w| w == ["-profile:v", "main10"]));
+        assert!(gpu.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert_eq!(ColorPath::Vulkan("Intel").device_args()[1], "vulkan=fc_vk:Intel");
+        assert!(
+            !retryable(&s, Backend::NvidiaNvenc, &ExportError::Encode("FFmpeg HEVC: encoder failed".into())),
+            "manual encoding must not turn into CPU encoding"
+        );
     }
 }

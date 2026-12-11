@@ -4,6 +4,9 @@ use super::{
     is_export_busy, pos2, vec2,
 };
 
+#[cfg(target_os = "linux")]
+use filmcraft_engine::export::{HevcColorConversion, HevcVulkanDevice};
+
 // ---------------------------------------------------------------------------------------------
 // middle: settings
 // ---------------------------------------------------------------------------------------------
@@ -67,7 +70,23 @@ fn combo_tips(
     if let Some(t) = current.and_then(&tip) {
         r.response.clone().on_hover_text(t);
     }
-    reg.add(id, r.response.rect, selected);
+    #[cfg(target_os = "linux")]
+    let property = match id {
+        "export.video.hevcColorConversion" => Some(tl!("Color conversion")),
+        "export.video.hevcVulkanDevice" => Some(tl!("Conversion GPU")),
+        _ => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let property: Option<&str> = None;
+    if let Some(property) = property {
+        let name = format!("{property}: {selected}");
+        if r.response.ctx.has_accesskit_node(r.response.id) {
+            r.response.ctx.accesskit_node_builder(r.response.id, |node| node.set_label(name.clone()));
+        }
+        reg.add(id, r.response.rect, &name);
+    } else {
+        reg.add(id, r.response.rect, selected);
+    }
     chosen
 }
 
@@ -535,6 +554,34 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                             }
                         }
                     });
+                    #[cfg(target_os = "linux")]
+                    if s.hevc_encoder != HevcEncoder::Platform {
+                        let eligible = s.hevc_bit_depth == 10 && matches!(s.hevc_encoder, HevcEncoder::Auto | HevcEncoder::NvidiaNvenc);
+                        row(ui, t, tl!("Color conversion"), |ui| {
+                            let labels = vec![(tl!("CPU (reference)").to_string(), true), (tl!("GPU (experimental)").to_string(), eligible)];
+                            let selected = usize::from(s.hevc_color_conversion == HevcColorConversion::Vulkan);
+                            if let Some(i) = combo(ui, reg, "export.video.hevcColorConversion", &labels[selected].0, &labels, 205.0) {
+                                s.hevc_color_conversion = if i == 0 { HevcColorConversion::Cpu } else { HevcColorConversion::Vulkan };
+                            }
+                        });
+                        if s.hevc_color_conversion == HevcColorConversion::Vulkan {
+                            row(ui, t, tl!("Conversion GPU"), |ui| {
+                                let devices = [HevcVulkanDevice::Auto, HevcVulkanDevice::Nvidia, HevcVulkanDevice::Intel];
+                                let labels = vec![(tl!("Auto").to_string(), true), ("NVIDIA".into(), true), ("Intel".into(), true)];
+                                let selected = devices.iter().position(|v| *v == s.hevc_vulkan_device).unwrap_or(0);
+                                if let Some(i) = combo(ui, reg, "export.video.hevcVulkanDevice", &labels[selected].0, &labels, 205.0) {
+                                    s.hevc_vulkan_device = devices[i];
+                                }
+                            });
+                            let hint = if eligible {
+                                tl!("Uses extra GPU memory. If unavailable, repeats with CPU color conversion while keeping the selected encoder.")
+                            } else {
+                                tl!("Experimental GPU color conversion requires NVIDIA HEVC Main 10; these settings use CPU color conversion.")
+                            };
+                            let response = ui.add(egui::Label::new(hint).wrap());
+                            reg.add("export.video.hevcColorConversion.hint", response.rect, hint);
+                        }
+                    }
                     if s.bitrate_mode == BitrateMode::Crf && s.hevc_encoder != HevcEncoder::Libx265 {
                         ui.label(tl!("GPU quality values are not equivalent to CPU CRF."));
                     }
@@ -878,4 +925,52 @@ fn effects_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: 
         }
     }
     browse
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod gpu_color_tests {
+    use super::*;
+
+    #[test]
+    fn experimental_color_controls_expose_names_and_keyboard_focus() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::for_kind(crate::theme::ThemeKind::Dark);
+        crate::theme::install(&ctx, &t);
+        let mut reg = Reg::default();
+        let mut settings = ExportSettings {
+            format: Format::Hevc,
+            hevc_encoder: HevcEncoder::NvidiaNvenc,
+            hevc_bit_depth: 10,
+            hevc_color_conversion: HevcColorConversion::Vulkan,
+            ..Default::default()
+        };
+        let mut frame = |reg: &mut Reg, events| {
+            reg.0.clear();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 1600.0))), events, ..Default::default() }, |ui| {
+                video_section(ui, reg, &mut settings, &t, 3840, 2160, false);
+            })
+        };
+        let mut out = frame(&mut reg, vec![]);
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("export controls accessibility tree");
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Color conversion: GPU (experimental)")).expect("named colour conversion control");
+        assert_ne!(node.role(), egui::accesskit::Role::Unknown);
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Conversion GPU")));
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Conversion GPU: Auto")));
+        eprintln!("GPU colour accessibility nodes: {:?}", tree.nodes.iter().filter_map(|(_, n)| n.label().map(|l| (n.role(), l))).collect::<Vec<_>>());
+        let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        for _ in 0..40 {
+            if ctx.memory(|m| m.focused()).is_some_and(|focus| focus.accesskit_id() == *id) {
+                break;
+            }
+            frame(&mut reg, vec![tab(true)]).textures_delta.clear();
+            frame(&mut reg, vec![tab(false)]).textures_delta.clear();
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|focus| focus.accesskit_id() == *id), "Tab reaches the conversion control");
+        let key = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(&mut reg, vec![key(true)]).textures_delta.clear();
+        frame(&mut reg, vec![key(false)]).textures_delta.clear();
+        assert!(reg.0.iter().any(|(id, _, _)| id == "export.video.hevcColorConversion.option.0"), "keyboard opens conversion choices");
+    }
 }

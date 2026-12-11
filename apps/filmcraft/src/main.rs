@@ -285,7 +285,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
 fn native_options(agent: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FilmCraft 0.20.2 DW3 GPU5")
+            .with_title("FilmCraft 0.20.2 DW3 GPU6")
             .with_inner_size([1600.0, 980.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
@@ -534,6 +534,11 @@ fn open_path(path: &str, reveal: bool) -> Result<(), String> {
 struct GpuFrameRenderer(filmcraft_gpu::ExportRenderer);
 
 impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
+    #[cfg(target_os = "linux")]
+    fn set_upload_cache_budget(&mut self, bytes: usize) {
+        self.0.set_upload_cache_budget(bytes);
+    }
+
     fn render(
         &mut self,
         project: &filmcraft_project::Project,

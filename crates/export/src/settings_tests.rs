@@ -1856,3 +1856,20 @@ fn gif_output_goes_through_the_reserved_handle_and_a_displaced_path_is_an_error(
     assert!(export(&p, seq, &settings, &m, &Progress::default()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"decoy", "the replaced entry must not be written");
 }
+
+#[test]
+fn old_export_settings_keep_reference_color_and_new_choices_round_trip() {
+    let original = serde_json::to_value(ExportSettings::default()).unwrap();
+    let mut old = original.clone();
+    old.as_object_mut().unwrap().remove("hevcColorConversion");
+    old.as_object_mut().unwrap().remove("hevcVulkanDevice");
+    let settings: ExportSettings = serde_json::from_value(old).unwrap();
+    assert_eq!(settings.hevc_color_conversion, crate::HevcColorConversion::Cpu);
+    let mut chosen = original;
+    chosen["hevcColorConversion"] = serde_json::json!("vulkan");
+    chosen["hevcVulkanDevice"] = serde_json::json!("intel");
+    let settings: ExportSettings = serde_json::from_value(chosen).unwrap();
+    let back = serde_json::to_value(settings).unwrap();
+    assert_eq!(back["hevcColorConversion"], "vulkan");
+    assert_eq!(back["hevcVulkanDevice"], "intel");
+}

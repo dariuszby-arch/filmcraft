@@ -150,6 +150,12 @@ impl ExportRenderer {
         self.compositor.caps()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn set_upload_cache_budget(&mut self, bytes: usize) {
+        self.compositor.set_upload_cache_budget(bytes);
+        log::info!("Export GPU upload cache payload limit: {} MiB", bytes / (1024 * 1024));
+    }
+
     /// The same float accumulator as `render`, fused directly into RGB48 on readback.
     /// CPU-image plans decline so the export retains its existing reference path.
     #[cfg(target_os = "linux")]

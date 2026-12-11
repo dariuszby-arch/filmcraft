@@ -128,6 +128,11 @@ pub trait FrameRenderer: Send {
     /// on the export's own thread instead of on the CPU inside the renderer.
     fn caps(&self) -> filmcraft_render::plan::DeviceCaps;
 
+    /// Bound retained upload payloads for a memory-sensitive export. Drivers can allocate
+    /// more than the logical payload size, so this is not a total-VRAM guarantee.
+    #[cfg(target_os = "linux")]
+    fn set_upload_cache_budget(&mut self, _bytes: usize) {}
+
     /// Opaque SDR RGB48, matching the float renderer followed by the export's 16-bit
     /// transfer and quantisation. Optional: `None` retains the float/reference path.
     /// Unlike RGBA8 this entry point must preserve precision below eight bits.
