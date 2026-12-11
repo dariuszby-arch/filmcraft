@@ -1,0 +1,16 @@
+{
+  "version": "n8.1.4-18-g22b33bc196-20261210",
+  "release": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-15-30",
+  "source": "https://github.com/FFmpeg/FFmpeg/archive/22b33bc19642b4bb46470fb06dd78706c07d8eb9.tar.gz",
+  "build_recipes": "https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+  "license": "GPL-3.0-or-later",
+  "linux": {
+    "archive": "ffmpeg-n8.1.4-18-g22b33bc196-linux64-gpl-8.1.tar.xz",
+    "archive_sha256": "29e752328512a07c005c119a08569aec1698e4250479730aad0e06da7a5cc3d9",
+    "ffmpeg_sha256": "581d63a9c1b53b34760cf1ca43c31d95884d5a62877f26ad1865c6028e64dca7"
+  },
+  "windows": {
+    "archive": "ffmpeg-n8.1.4-18-g22b33bc196-win64-gpl-8.1.zip",
+    "archive_sha256": "61a9217fc6a6f3988959354d247b569c1be9c5bfc3fe913b6901d54c9b564138"
+  }
+}

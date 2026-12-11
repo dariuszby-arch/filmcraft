@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+filmcraft_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# The private executable is selected even if PATH or an old shell variable names FFmpeg 5.
+export FILMCRAFT_FFMPEG="$filmcraft_dir/usr/bin/ffmpeg"
+export PATH="$filmcraft_dir/usr/bin${PATH:+:$PATH}"
+export LD_LIBRARY_PATH="$filmcraft_dir/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$filmcraft_dir/usr/bin/filmcraft" "$@"

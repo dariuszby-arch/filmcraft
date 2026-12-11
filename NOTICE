@@ -297,3 +297,10 @@ listed in ATTRIBUTION.md.
 bytemuck 1.25.2 is used unmodified under its Zlib OR Apache-2.0 OR MIT licence.
 Copyright 2019 Lokathor; see the dependency's licence files and the MIT and
 Apache-2.0 licence texts accompanying this distribution.
+
+FilmCraft DW downstream one-file distribution:
+The packaged FFmpeg executable remains a separate, unmodified program under
+GPLv3 or later. Its original licence and an origin/source notice accompany it.
+Pinned binary/source locations are recorded in packaging/standalone/ffmpeg-lock.json.
+The standalone launcher uses RustCrypto sha2 0.10.9 (MIT OR Apache-2.0).
+This software is based in part on the work of the Independent JPEG Group.

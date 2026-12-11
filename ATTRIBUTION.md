@@ -198,3 +198,16 @@ SHA-256 (`crates/speech/src/models.rs`, `docs/transcripts.md`).
 | Full SDR grading GPU passes | FilmCraft upstream PR #5311, commit c68ca2795929db1a271a338e437939045fc3228b, https://github.com/storytold/filmcraft/pull/5311 | MIT OR Apache-2.0 | Adapted grading passes and parity tests; excluded Warp Stabilizer and NVDEC changes. |
 | Cache-local CPU blur | FilmCraft upstream PR #2043, commit 2cb6abdeec54e94bd935f2129855a485c8cdecb1, https://github.com/storytold/filmcraft/pull/2043 | MIT OR Apache-2.0 | Ported strip-wise blur and bit-identity oracle tests. |
 | bytemuck (unmodified dependency) | https://crates.io/crates/bytemuck/1.25.2 | Zlib OR Apache-2.0 OR MIT | Used by the upstream GPU plane upload. |
+
+## Downstream one-file runtime
+
+- Build-time packaged `ffmpeg` / `ffmpeg.exe`: FFmpeg authors and included library
+  authors; original FFmpeg-Builds release `autobuild-2026-12-10-15-30`,
+  `n8.1.4-18-g22b33bc196-20261210`; GPL-3.0-or-later. See
+  `packaging/standalone/ffmpeg-lock.json` for exact origin/checksums and source.
+  Original executable bytes and licence are preserved; invoked as a separate
+  process. This bundle is the explicit request of the FilmCraft DW downstream
+  owner, distinct from upstream Craft's distribution policy.
+- Standalone launcher, packaging scripts and numerical cache-test fixtures:
+  original work for this repository, MIT OR Apache-2.0. SHA256 is supplied by
+  RustCrypto sha2 0.10.9 (MIT OR Apache-2.0), without vendored implementation code.
